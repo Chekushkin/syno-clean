@@ -62,18 +62,19 @@
 //! [`ops_cancelled_by`]: crate::delete::ops_cancelled_by
 //! [`validate_path`]: crate::delete::validate_path
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, mpsc};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::api::client::SynoClient;
 use crate::api::download_station;
 use crate::api::file_station::{self, PathInfo};
 use crate::delete::{self, DeleteItem, DeleteOptions, DeletePlan, ExpectedKind, Op, PayloadState};
 use crate::error::{Error, PERMISSION_DENIED_CODE, Result};
-use crate::model::{Task, VolumeUsage};
+use crate::model::{Task, TaskFile, VolumeUsage};
 
 /// How many events may queue before a sender has to wait.
 ///
@@ -135,6 +136,10 @@ pub enum AppEvent {
     /// How full the NAS's volumes are, for the storage band. Display only; a
     /// failed read sends nothing at all — see [`poll_storage_once`].
     Storage(Vec<VolumeUsage>),
+    /// File lists for some tasks, by id, from the background fetch the poller
+    /// runs beside the task list (see [`FileListSchedule`]). The poll itself
+    /// carries none. A failed fetch sends nothing, like [`AppEvent::Storage`].
+    TaskFiles(Vec<(String, Vec<TaskFile>)>),
     /// A whole operation finished — see [`spawn_delete`] and [`spawn_task_op`].
     OpDone {
         op: OpKind,
@@ -250,6 +255,92 @@ impl StorageSchedule {
     }
 }
 
+/// How many tasks one background file-list fetch asks about.
+///
+/// Small on purpose. On a real DSM 7 NAS a `getinfo` with the `file` block for
+/// all 31 tasks took ~39 s — past the 30 s request timeout — while batches of
+/// one to eight took 0.4-8 s with no clean relation to the size. Four keeps
+/// each request far inside the bound; the batches run back to back.
+pub const FILES_BATCH: usize = 4;
+// A 31-task `getinfo` with `file` took ~39 s on a real NAS: keep it small.
+const _: () = assert!(FILES_BATCH > 0 && FILES_BATCH <= 8);
+
+/// How long before a task is asked about again when its file list could not
+/// be had, or came back empty. Empty is retried because a magnet link has no
+/// file list until its metadata arrives; a non-empty one is never re-fetched.
+pub const FILES_RETRY: Duration = Duration::from_secs(60);
+
+/// What one background file-list fetch hands back to the poller: the ids it
+/// asked about, and what DSM said.
+type FileFetch = (Vec<String>, Result<Vec<(String, Vec<TaskFile>)>>);
+
+/// Which tasks still need their file list fetched.
+///
+/// The poll leaves the `file` block out (see
+/// `download_station::LIST_ADDITIONAL`); this is the other half. Pure — `now`
+/// is passed in — so the schedule is testable without a timer.
+#[derive(Debug, Default)]
+struct FileListSchedule {
+    /// Tasks whose **non-empty** file list has been delivered. A torrent's file
+    /// list does not change over its life (only the `wanted` flags do, which
+    /// path resolution deliberately ignores), so these are done for good.
+    done: HashSet<String>,
+    /// When each other task was last asked about.
+    last_attempt: HashMap<String, Instant>,
+}
+
+impl FileListSchedule {
+    /// Forget tasks that no longer exist, so neither map grows for ever.
+    fn retain(&mut self, live: &[String]) {
+        let live: HashSet<&str> = live.iter().map(String::as_str).collect();
+        self.done.retain(|id| live.contains(id.as_str()));
+        self.last_attempt.retain(|id, _| live.contains(id.as_str()));
+    }
+
+    /// The next tasks to ask about, in list order: not yet done, and never
+    /// asked or last asked at least [`FILES_RETRY`] ago.
+    fn next_batch(&self, live: &[String], now: Instant) -> Vec<String> {
+        live.iter()
+            .filter(|id| !self.done.contains(*id))
+            .filter(|id| {
+                self.last_attempt
+                    .get(*id)
+                    .is_none_or(|at| now.saturating_duration_since(*at) >= FILES_RETRY)
+            })
+            .take(FILES_BATCH)
+            .cloned()
+            .collect()
+    }
+
+    /// Stamp the retry clock — on every attempt, before its result is known,
+    /// so a failing NAS costs one request per task a minute.
+    fn attempted(&mut self, ids: &[String], now: Instant) {
+        for id in ids {
+            self.last_attempt.insert(id.clone(), now);
+        }
+    }
+
+    /// Record what arrived. Only a non-empty list closes a task.
+    fn delivered(&mut self, files: &[(String, Vec<TaskFile>)]) {
+        for (id, list) in files {
+            if !list.is_empty() {
+                self.done.insert(id.clone());
+                self.last_attempt.remove(id);
+            }
+        }
+    }
+}
+
+/// What a task poll came back with.
+enum Polled {
+    /// The receiver is gone; the poller should stop.
+    Closed,
+    /// The poll failed and was reported; keep going.
+    Failed,
+    /// The ids of every task, in list order, for the file-list fetch.
+    Listed(Vec<String>),
+}
+
 /// Refresh the task list forever, reporting each result down `tx`.
 ///
 /// Ticks on `interval` — the first tick is immediate, so the table fills in as
@@ -261,6 +352,12 @@ impl StorageSchedule {
 /// ([`STORAGE_INTERVAL`]) and after the task poll. An explicit refresh (`r`)
 /// reads storage too, throttle or not — it's the key pressed right after a
 /// delete, when the free-space figure is the point.
+///
+/// **File lists are fetched beside it**, [`FILES_BATCH`] tasks at a time, one
+/// fetch in flight, each delivered as an [`AppEvent::TaskFiles`]. They run in a
+/// `JoinSet` the poller owns, so aborting the poller (which `main` does before
+/// waiting on an op batch, to keep the channel drained) aborts them too —
+/// nothing else is left sending into the channel.
 pub fn spawn_poller(
     client: Arc<SynoClient>,
     interval: Duration,
@@ -273,6 +370,9 @@ pub fn spawn_poller(
         // burst of back-to-back polls; the NAS only ever needs the newest list.
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut storage = StorageSchedule::new();
+        let mut files = FileListSchedule::default();
+        let mut fetch: JoinSet<FileFetch> = JoinSet::new();
+        let mut live: Vec<String> = Vec::new();
 
         loop {
             let mut forced = false;
@@ -284,12 +384,29 @@ pub fn spawn_poller(
                     ticker.reset();
                     forced = true;
                 }
+                Some(joined) = fetch.join_next(), if !fetch.is_empty() => {
+                    if !finish_file_fetch(joined, &mut files, &tx).await {
+                        tracing::debug!("the event channel closed; the poller is stopping");
+                        return;
+                    }
+                    // Straight on to the next batch rather than waiting a tick.
+                    start_file_fetch(&client, &mut fetch, &mut files, &live);
+                    continue;
+                }
             }
 
-            if !poll_once(&client, &tx).await {
-                tracing::debug!("the event channel closed; the poller is stopping");
-                return;
+            match poll_once(&client, &tx).await {
+                Polled::Closed => {
+                    tracing::debug!("the event channel closed; the poller is stopping");
+                    return;
+                }
+                Polled::Failed => {}
+                Polled::Listed(ids) => {
+                    files.retain(&ids);
+                    live = ids;
+                }
             }
+            start_file_fetch(&client, &mut fetch, &mut files, &live);
 
             if storage.due(forced) && !poll_storage_once(&client, &tx, &mut storage).await {
                 tracing::debug!("the event channel closed; the poller is stopping");
@@ -299,19 +416,86 @@ pub fn spawn_poller(
     })
 }
 
-/// One poll. Returns whether the channel is still open.
+/// One poll.
 ///
 /// Failure is data, not control flow: it becomes an [`AppEvent::Error`] for the
 /// footer and the caller keeps polling.
-async fn poll_once(client: &SynoClient, tx: &Sender) -> bool {
-    let event = match download_station::list_tasks(client).await {
-        Ok(tasks) => AppEvent::Tasks(tasks),
+async fn poll_once(client: &SynoClient, tx: &Sender) -> Polled {
+    let (event, ids) = match download_station::list_tasks(client).await {
+        Ok(tasks) => {
+            let ids = tasks.iter().map(|task| task.id.clone()).collect();
+            (AppEvent::Tasks(tasks), Some(ids))
+        }
         Err(err) => {
             tracing::warn!(%err, "refreshing the task list failed");
-            AppEvent::Error(format!("refresh failed: {err}"))
+            (AppEvent::Error(format!("refresh failed: {err}")), None)
         }
     };
-    tx.send(event).await.is_ok()
+    match (tx.send(event).await, ids) {
+        (Err(_), _) => Polled::Closed,
+        (Ok(()), None) => Polled::Failed,
+        (Ok(()), Some(ids)) => Polled::Listed(ids),
+    }
+}
+
+/// Start the next file-list fetch, unless one is in flight or nothing is due.
+fn start_file_fetch(
+    client: &Arc<SynoClient>,
+    fetch: &mut JoinSet<FileFetch>,
+    schedule: &mut FileListSchedule,
+    live: &[String],
+) {
+    if !fetch.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    let batch = schedule.next_batch(live, now);
+    if batch.is_empty() {
+        return;
+    }
+    schedule.attempted(&batch, now);
+    let client = Arc::clone(client);
+    fetch.spawn(async move {
+        let result = download_station::task_files(&client, &batch).await;
+        (batch, result)
+    });
+}
+
+/// Deliver a finished file-list fetch. Returns whether the channel is still
+/// open. A failure is logged and **reports nothing**, like the storage read:
+/// the task poll owns the error banner, and the affected tasks are simply
+/// asked about again after [`FILES_RETRY`] — their deletes refuse meanwhile.
+async fn finish_file_fetch(
+    joined: std::result::Result<FileFetch, tokio::task::JoinError>,
+    schedule: &mut FileListSchedule,
+    tx: &Sender,
+) -> bool {
+    match joined {
+        Ok((asked, Ok(files))) => {
+            schedule.delivered(&files);
+            tracing::info!(
+                asked = asked.len(),
+                answered = files.len(),
+                "fetched task file lists"
+            );
+            if files.len() < asked.len() {
+                tracing::info!(
+                    asked = asked.len(),
+                    answered = files.len(),
+                    "DSM answered for only some of the tasks whose file lists were asked for"
+                );
+            }
+            files.is_empty() || tx.send(AppEvent::TaskFiles(files)).await.is_ok()
+        }
+        Ok((asked, Err(err))) => {
+            tracing::warn!(%err, tasks = asked.len(), "fetching task file lists failed");
+            true
+        }
+        Err(err) => {
+            tracing::warn!(%err, "the file-list fetch did not finish");
+            true
+        }
+    }
 }
 
 /// One storage read. Returns whether the channel is still open, like
@@ -1556,6 +1740,76 @@ mod tests {
 
     use super::*;
     use crate::model::TaskStatus;
+
+    // ---- the file-list schedule --------------------------------------------
+
+    fn id_list(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("dbid_{i:03}")).collect()
+    }
+
+    #[test]
+    fn file_lists_are_fetched_a_few_tasks_at_a_time_in_list_order() {
+        let live = id_list(10);
+        let mut schedule = FileListSchedule::default();
+        let now = Instant::now();
+
+        let first = schedule.next_batch(&live, now);
+        assert_eq!(first, live[..FILES_BATCH]);
+        schedule.attempted(&first, now);
+
+        // The next batch moves on rather than re-asking an in-flight one.
+        assert_eq!(
+            schedule.next_batch(&live, now),
+            live[FILES_BATCH..2 * FILES_BATCH]
+        );
+    }
+
+    #[test]
+    fn a_delivered_list_is_never_fetched_again_and_an_empty_one_is_retried() {
+        let live = id_list(2);
+        let mut schedule = FileListSchedule::default();
+        let now = Instant::now();
+        schedule.attempted(&live, now);
+        schedule.delivered(&[
+            (live[0].clone(), fixture_task("dbid_001").files),
+            // A magnet link before its metadata: nothing yet.
+            (live[1].clone(), Vec::new()),
+        ]);
+
+        assert!(schedule.next_batch(&live, now).is_empty(), "throttled");
+        let later = now + FILES_RETRY;
+        assert_eq!(schedule.next_batch(&live, later), [live[1].clone()]);
+    }
+
+    #[test]
+    fn a_failed_fetch_waits_out_the_retry_interval() {
+        let live = id_list(1);
+        let mut schedule = FileListSchedule::default();
+        let now = Instant::now();
+        schedule.attempted(&live, now);
+        // Nothing delivered: the attempt alone throttles it.
+        assert!(
+            schedule
+                .next_batch(&live, now + FILES_RETRY - Duration::from_secs(1))
+                .is_empty()
+        );
+        assert_eq!(schedule.next_batch(&live, now + FILES_RETRY), live);
+    }
+
+    #[test]
+    fn a_vanished_task_is_forgotten_by_the_schedule() {
+        let live = id_list(2);
+        let mut schedule = FileListSchedule::default();
+        let now = Instant::now();
+        schedule.attempted(&live, now);
+        schedule.delivered(&[(live[0].clone(), fixture_task("dbid_001").files)]);
+
+        schedule.retain(&[]);
+        assert!(schedule.done.is_empty());
+        assert!(schedule.last_attempt.is_empty());
+        // An id DSM reuses starts from scratch.
+        assert_eq!(schedule.next_batch(&live, now), live);
+    }
 
     #[test]
     fn op_kinds_are_named_for_the_footer() {

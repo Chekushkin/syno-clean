@@ -442,6 +442,20 @@ pub fn resolve_delete_target(task: &Task) -> Result<ResolvedTarget> {
 /// recursively deleted instead. The old rule agreed with this one on 38 of 40
 /// only because a single-file torrent's title *is* its filename.
 fn resolve_name(task: &Task) -> Result<(String, ExpectedKind)> {
+    // The poll does not carry file lists; they arrive per task in the
+    // background. Until one has, the empty list is "not asked yet", and read
+    // as data it would resolve an HTTP task by title with no shape check and
+    // a `finished` torrent through the exception below. Refuse instead: the
+    // dialog shows it as SKIPPED, and the next `d` a moment later resolves it.
+    if !task.files_loaded {
+        return Err(Error::unsafe_path(
+            &task.title,
+            "its file list has not arrived from the NAS yet, so the shape to expect on \
+             disk is unknown; try again in a moment (or use --no-delete-files to remove \
+             the task without touching the volume)",
+        ));
+    }
+
     // A loaded torrent always has a file list, so one arriving without it is an
     // anomaly. The path would still be `{destination}/{title}`, but nothing
     // corroborates the shape and nothing shows DSM had the metadata at all, so
@@ -2280,6 +2294,51 @@ mod tests {
             };
             assert!(resolve_delete_target(&task).is_err(), "{status:?}");
         }
+    }
+
+    #[test]
+    fn a_task_whose_file_list_has_not_arrived_is_refused_whatever_its_shape() {
+        // The poll carries no file lists. An empty one read as data would
+        // resolve an HTTP task by title with no shape check, and a finished
+        // torrent through the title exception above — on a list nobody has
+        // fetched yet.
+        for task in [
+            bare(),
+            Task {
+                task_type: TaskType::BitTorrent,
+                status: TaskStatus::Finished,
+                ..bare()
+            },
+            task("dbid_001"),
+        ] {
+            let unloaded = Task {
+                files: Vec::new(),
+                files_loaded: false,
+                ..task
+            };
+            let err = resolve_delete_target(&unloaded).expect_err("must refuse");
+            assert!(err.to_string().contains("not arrived"), "{err}");
+            assert!(err.to_string().contains("--no-delete-files"), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_unloaded_file_list_still_allows_a_task_only_delete() {
+        // The refusal protects a path; `--no-delete-files` uses none, so the
+        // row stays removable that way, like every other refusal.
+        let item = DeleteItem::for_task(&Task {
+            files_loaded: false,
+            ..bare()
+        });
+        assert!(item.is_refused());
+        assert!(!will_act(&item, DeleteOptions::default()));
+        assert!(will_act(
+            &item,
+            DeleteOptions {
+                delete_files: false,
+                ..DeleteOptions::default()
+            }
+        ));
     }
 
     #[test]
