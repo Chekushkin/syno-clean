@@ -7,6 +7,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+Nothing yet.
+
+## [0.2.0] - 2026-12-21
+
 ### Added
 
 - **A deleted row crumbles to dust.** When the NAS confirms a delete, the row falls
@@ -237,6 +241,7 @@ version to have changed anything from.
   and free no space.** That is a DSM setting this program does not control.
 - **`--logout` is not suppressed by `--dry-run`** — ending a session destroys no data.
 
-[Unreleased]: https://github.com/Chekushkin/syno-clean/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/Chekushkin/syno-clean/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Chekushkin/syno-clean/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/Chekushkin/syno-clean/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Chekushkin/syno-clean/releases/tag/v0.1.0
