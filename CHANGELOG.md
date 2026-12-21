@@ -9,6 +9,25 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 Nothing yet.
 
+## [0.1.1] - 2026-12-21
+
+### Fixed
+
+- **The task table fills on a NAS with a large library.** Each poll asked DSM for
+  every task's file list. On a real DSM 7 NAS with 31 tasks and 281 files, that took
+  about 48 seconds, past the 30-second request timeout. Every refresh failed, and the
+  table never left "Waiting for the task list". The poll now leaves file lists out
+  and finishes in about 2 seconds. File lists are fetched separately in the
+  background, four tasks at a time, and each is kept once it arrives. A delete
+  whose file list has not arrived yet is shown as skipped. A moment later the same
+  delete goes through.
+- **The pause check before a delete no longer fetches file lists.** It has a time
+  limit, and fetching even one task's file list could take 7 to 12 seconds.
+- **A network error now says why it happened.** The footer and the log used to show
+  only "error sending request for url (…)". That looked the same whether the NAS was
+  unreachable or just slow. A timeout now names the limit it hit, and any other
+  error includes its underlying reason, such as "Connection refused".
+
 ## [0.1.0] - 2026-12-21
 
 ### Fixed
@@ -201,5 +220,6 @@ version to have changed anything from.
   and free no space.** That is a DSM setting this program does not control.
 - **`--logout` is not suppressed by `--dry-run`** — ending a session destroys no data.
 
-[Unreleased]: https://github.com/Chekushkin/syno-clean/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Chekushkin/syno-clean/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/Chekushkin/syno-clean/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Chekushkin/syno-clean/releases/tag/v0.1.0
