@@ -88,6 +88,7 @@ async fn main() -> Result<()> {
     // the README; it does not need a permanent row.
     let mut app = App::new(Vec::new())
         .with_delete_options(DeleteOptions::from_config(&resolved))
+        .with_animations(resolved.animations)
         .with_connection(format!(
             "{}@{}",
             resolved.username,
@@ -335,6 +336,9 @@ async fn run_tui(
     Ok(())
 }
 
+/// How long one frame of the delete animation stays up — about 30 a second.
+const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+
 /// Draw, wait, dispatch — until the app says to stop or the terminal fails.
 ///
 /// Split out of [`run_tui`] purely so that **every** way out of it, `?`
@@ -348,6 +352,12 @@ async fn event_loop(
     in_flight: &mut Vec<tokio::task::JoinHandle<()>>,
 ) -> Result<()> {
     let mut pending_read = None;
+    // Outside the loop for the same reason as the read: a timer re-created per
+    // iteration would be pushed back by every key press, and a held `j` would
+    // freeze the animation. `Delay` because a slow terminal should get a slower
+    // animation, not a burst of frames it cannot keep up with.
+    let mut frames = tokio::time::interval(FRAME_INTERVAL);
+    frames.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     while !app.should_quit() {
         in_flight.retain(|handle| !handle.is_finished());
@@ -372,6 +382,9 @@ async fn event_loop(
         let next = tokio::select! {
             result = read => Next::Terminal(result),
             Some(app_event) = rx.recv() => Next::Background(app_event),
+            // Disabled unless something is moving, so an idle table costs no
+            // redraws.
+            _ = frames.tick(), if app.is_animating() => Next::Frame,
         };
 
         match next {
@@ -380,6 +393,7 @@ async fn event_loop(
                 app.handle_event(result??);
             }
             Next::Background(app_event) => app.apply_event(app_event),
+            Next::Frame => app.advance_animation(),
         }
 
         // `r` is a request, not an action: the app records it and the poller —
@@ -445,9 +459,9 @@ async fn event_loop(
 /// Round trips one delete item makes **outside** the two bounded waits below:
 /// the `getinfo` and the `pause` that bracket the pause confirmation, the
 /// existence check before the file delete, the re-check after it, and the task
-/// delete itself. Each is bounded by
+/// delete itself — plus every attempt at a file list that had not arrived. Each is bounded by
 /// [`REQUEST_TIMEOUT`](syno_clean::api::client::REQUEST_TIMEOUT).
-const IN_FLIGHT_ROUND_TRIPS: u64 = 5;
+const IN_FLIGHT_ROUND_TRIPS: u64 = 5 + event::FILE_LIST_ATTEMPTS;
 
 /// How long a still-running batch may go **without reporting progress** before
 /// the wait gives up on it.
@@ -643,6 +657,8 @@ fn progress_line(event: &AppEvent) -> Option<String> {
 enum Next {
     Terminal(std::result::Result<std::io::Result<Event>, tokio::task::JoinError>),
     Background(AppEvent),
+    /// The delete animation is due its next frame.
+    Frame,
 }
 
 /// The hidden `--dump-api-info` / `--dump-tasks-json` modes.
@@ -857,6 +873,7 @@ mod tests {
     /// One finished item, as a batch would report it.
     fn progress_item(title: &str) -> syno_clean::event::ItemReport {
         syno_clean::event::ItemReport {
+            id: String::new(),
             title: title.to_string(),
             outcome: syno_clean::event::ItemOutcome::Done("deleted".to_string()),
         }

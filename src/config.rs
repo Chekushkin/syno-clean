@@ -47,6 +47,8 @@ pub const DEFAULT_REFRESH_SECS: u64 = 3;
 pub const DEFAULT_DELETE_FILES: bool = true;
 /// Certificate validation is on unless explicitly disabled.
 pub const DEFAULT_INSECURE: bool = false;
+/// Deleted rows crumble to dust unless told not to.
+pub const DEFAULT_ANIMATIONS: bool = true;
 
 /// Environment variable names, all of them.
 pub mod env_vars {
@@ -54,6 +56,7 @@ pub mod env_vars {
     pub const PORT: &str = "SYNO_CLEAN_PORT";
     pub const HTTPS: &str = "SYNO_CLEAN_HTTPS";
     pub const INSECURE: &str = "SYNO_CLEAN_INSECURE";
+    pub const ANIMATIONS: &str = "SYNO_CLEAN_ANIMATIONS";
     pub const USERNAME: &str = "SYNO_CLEAN_USERNAME";
     pub const PASSWORD: &str = "SYNO_CLEAN_PASSWORD";
     pub const OTP: &str = "SYNO_CLEAN_OTP";
@@ -101,10 +104,12 @@ pub struct Config {
     pub password: Option<String>,
     pub refresh_secs: Option<u64>,
     pub delete_files: Option<bool>,
+    /// Whether a deleted row disintegrates. Cosmetic.
+    pub animations: Option<bool>,
 }
 
 /// Keys this version understands; anything else in the file is ignored.
-pub const KNOWN_KEYS: [&str; 8] = [
+pub const KNOWN_KEYS: [&str; 9] = [
     "host",
     "port",
     "https",
@@ -113,6 +118,7 @@ pub const KNOWN_KEYS: [&str; 8] = [
     "password",
     "refresh_secs",
     "delete_files",
+    "animations",
 ];
 
 impl Config {
@@ -174,6 +180,7 @@ impl Config {
             // key cover it, and an env var that silently disables the tool's
             // main function is a footgun.
             delete_files: None,
+            animations: parse_env(get, env_vars::ANIMATIONS, parse_bool)?,
         })
     }
 }
@@ -360,6 +367,9 @@ pub const CONFIG_TEMPLATE: &str = r#"# syno-clean configuration
 # Delete the downloaded files as well as the Download Station task.
 # Set to false to remove the task only and leave the files on the volume.
 # delete_files = true
+
+# Let a deleted row crumble to dust instead of just disappearing.
+# animations = true
 "#;
 
 /// Write [`CONFIG_TEMPLATE`] to `path`, creating the directory if needed.
@@ -402,6 +412,7 @@ pub struct ResolvedConfig {
     pub username: String,
     pub refresh_secs: u64,
     pub delete_files: bool,
+    pub animations: bool,
     pub dry_run: bool,
     pub logout: bool,
 }
@@ -472,6 +483,14 @@ pub fn merge(file: Config, env: Config, cli: &Cli) -> Result<ResolvedConfig> {
         file.delete_files.unwrap_or(DEFAULT_DELETE_FILES)
     };
 
+    let animations = if cli.no_animation {
+        false
+    } else {
+        env.animations
+            .or(file.animations)
+            .unwrap_or(DEFAULT_ANIMATIONS)
+    };
+
     Ok(ResolvedConfig {
         host,
         port,
@@ -480,6 +499,7 @@ pub fn merge(file: Config, env: Config, cli: &Cli) -> Result<ResolvedConfig> {
         username,
         refresh_secs,
         delete_files,
+        animations,
         dry_run: cli.dry_run,
         logout: cli.logout,
     })
@@ -996,6 +1016,7 @@ delete_files = true
             password: None,
             refresh_secs: Some(3),
             delete_files: Some(true),
+            animations: None,
         }
     }
 
@@ -1053,6 +1074,29 @@ delete_files = true
         assert!(resolved.insecure);
         assert_eq!(resolved.refresh_secs, 30);
         assert!(!resolved.delete_files);
+    }
+
+    #[test]
+    fn animations_follow_the_usual_precedence_with_a_one_way_flag() {
+        let resolve = |file: Option<bool>, env: Option<bool>, no_animation: bool| {
+            let file = Config {
+                animations: file,
+                ..file_layer()
+            };
+            let env = Config {
+                animations: env,
+                ..Config::default()
+            };
+            let cli = Cli {
+                no_animation,
+                ..cli()
+            };
+            merge(file, env, &cli).expect("valid").animations
+        };
+        assert!(resolve(None, None, false), "on by default");
+        assert!(!resolve(Some(false), None, false));
+        assert!(resolve(Some(false), Some(true), false), "env beats file");
+        assert!(!resolve(Some(true), Some(true), true), "the flag wins");
     }
 
     #[test]

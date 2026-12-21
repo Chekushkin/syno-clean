@@ -9,6 +9,27 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 Nothing yet.
 
+## [0.2.0] - 2026-12-21
+
+### Added
+
+- **A deleted row crumbles to dust.** When the NAS confirms a delete, the row falls
+  apart where it stood and the gap closes behind it. Failed, skipped and dry-run items
+  never do. Turn it off with `--no-animation`, `SYNO_CLEAN_ANIMATIONS=false` or
+  `animations = false`.
+- The storage band highlights a volume when a delete has really freed space on it.
+
+### Changed
+
+- A deleted task leaves the table as soon as its own delete is confirmed, rather than
+  at the refresh after the whole batch.
+
+### Fixed
+
+- **A download that was just added can be deleted straight away.** It used to be
+  skipped with "its file list has not arrived from the NAS yet", for minutes on a NAS
+  busy downloading. The delete now fetches that list itself, before it touches anything.
+
 ## [0.1.1] - 2026-12-21
 
 ### Fixed
@@ -220,6 +241,7 @@ version to have changed anything from.
   and free no space.** That is a DSM setting this program does not control.
 - **`--logout` is not suppressed by `--dry-run`** — ending a session destroys no data.
 
-[Unreleased]: https://github.com/Chekushkin/syno-clean/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/Chekushkin/syno-clean/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Chekushkin/syno-clean/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/Chekushkin/syno-clean/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Chekushkin/syno-clean/releases/tag/v0.1.0

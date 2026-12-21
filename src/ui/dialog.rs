@@ -1601,6 +1601,7 @@ mod tests {
 
     fn item(title: &str, outcome: crate::event::ItemOutcome) -> crate::event::ItemReport {
         crate::event::ItemReport {
+            id: String::new(),
             title: title.to_string(),
             outcome,
         }

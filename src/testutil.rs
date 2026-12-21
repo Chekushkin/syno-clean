@@ -80,6 +80,7 @@ pub fn offline_config() -> ResolvedConfig {
         username: "tester".to_string(),
         refresh_secs: 3,
         delete_files: true,
+        animations: true,
         dry_run: true,
         logout: false,
     }

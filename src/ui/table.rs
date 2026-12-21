@@ -34,9 +34,10 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::Paragraph;
 
-use crate::app::App;
+use crate::app::{App, DisplayRow};
 use crate::format::{self, DASH, display_width, truncate_ellipsis};
 use crate::model::{Task, TaskStatus};
+use crate::ui::dust;
 use crate::view::View;
 
 /// Which edge a cell's text is pushed against.
@@ -392,7 +393,7 @@ pub fn header_line(view: &View, widths: &[usize]) -> Line<'static> {
 /// `visible` is [`App::visible`], computed once by the caller
 /// ([`crate::ui::render`]) and passed down rather than asked for again here —
 /// it is a filter, a search and a sort per call. The caller also handles the
-/// empty case, so `visible` is never empty here.
+/// empty case, so there is always a row here, though it may be a ghost.
 pub fn render(frame: &mut Frame, app: &App, area: Rect, visible: &[usize]) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -408,15 +409,23 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect, visible: &[usize]) {
     // Clamped against *this* frame's height, which the app may not have been
     // told about yet — a resize is seen here one draw before `set_page_size`.
     let offset = app.scroll_offset_for(visible.len(), height);
-    let rows: Vec<Line> = visible
-        .iter()
-        .enumerate()
+    let rows: Vec<Line> = app
+        .display_rows(visible.len())
+        .into_iter()
         .skip(offset)
         .take(height)
-        .map(|(row, &index)| {
-            let task = &app.tasks[index];
-            let selected = app.is_selected(&task.id);
-            row_line(task, selected, &widths).style(row_style(selected, row == app.cursor))
+        .map(|row| match row {
+            DisplayRow::Live(row) => {
+                let task = &app.tasks[visible[row]];
+                let selected = app.is_selected(&task.id);
+                row_line(task, selected, &widths).style(row_style(selected, row == app.cursor))
+            }
+            DisplayRow::Ghost(ghost) => {
+                let line = row_line(&ghost.task, ghost.selected, &widths)
+                    .style(row_style(ghost.selected, false));
+                let seed = dust::seed(&ghost.task.id);
+                dust::dust_line(&line, seed, ghost.frame, usize::from(area.width))
+            }
         })
         .collect();
 

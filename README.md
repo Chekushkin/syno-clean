@@ -7,7 +7,7 @@ A terminal tool to view and clean up **Synology Download Station** tasks. It del
 In DSM's web UI, deleting a task leaves the files on your drive. You have to go to File Station to delete them manually. `syno-clean` shows all tasks in a table. You can sort, filter, and select many tasks at once. It removes both the files and the task in one step. It does not install anything on your NAS. It just talks to the DSM API using HTTP.
 
 ```text
- syno-clean 0.1.1 · demo@nas.local:5001                                                                 14 / 14 tasks
+ syno-clean 0.2.0 · demo@nas.local:5001                                                                 14 / 14 tasks
   Name▲        Status            Size  Progress      ↓ Speed      ↑ Speed  Ratio Seeds/Peers      ETA Destination
 ✓ Absolute.De… finished     256.0 MiB    100.0%            —            —   1.00           —        ∞ /volume1/downlo…
 ✓ archlinux-2… finished       1.1 GiB    100.0%            —            —   0.50           —        ∞ downloads
@@ -78,6 +78,7 @@ insecure     = false     # accept a self-signed / invalid TLS certificate
 username     = "demo"
 refresh_secs = 3         # must be > 0
 delete_files = true      # false = remove the DSM task only, leave the files
+animations   = true      # false = deleted rows just disappear (--no-animation)
 ```
 
 Each setting has a matching `SYNO_CLEAN_*` env var and a CLI flag (see `--help`). The `delete_files` setting has **no** env var to prevent accidental mistakes. Use `--no-delete-files` or the config file instead. Quitting normally does not log you out. Use `--logout` to clear the session.
