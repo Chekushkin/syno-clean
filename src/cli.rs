@@ -47,6 +47,10 @@ pub struct Cli {
     #[arg(long = "no-delete-files")]
     pub no_delete_files: bool,
 
+    /// Remove deleted rows at once instead of letting them crumble to dust.
+    #[arg(long = "no-animation")]
+    pub no_animation: bool,
+
     /// Write logs here instead of `~/.cache/syno-clean/syno-clean.log`.
     #[arg(long = "log-file", value_name = "PATH")]
     pub log_file: Option<PathBuf>,
@@ -122,6 +126,7 @@ mod tests {
             "--refresh-secs",
             "7",
             "--no-delete-files",
+            "--no-animation",
             "--log-file",
             "/tmp/s.log",
             "--dry-run",
@@ -143,6 +148,7 @@ mod tests {
         assert!(cli.insecure);
         assert_eq!(cli.refresh_secs, Some(7));
         assert!(cli.no_delete_files);
+        assert!(cli.no_animation);
         assert_eq!(
             cli.log_file.as_deref(),
             Some(std::path::Path::new("/tmp/s.log"))

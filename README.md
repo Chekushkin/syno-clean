@@ -78,6 +78,7 @@ insecure     = false     # accept a self-signed / invalid TLS certificate
 username     = "demo"
 refresh_secs = 3         # must be > 0
 delete_files = true      # false = remove the DSM task only, leave the files
+animations   = true      # false = deleted rows just disappear (--no-animation)
 ```
 
 Each setting has a matching `SYNO_CLEAN_*` env var and a CLI flag (see `--help`). The `delete_files` setting has **no** env var to prevent accidental mistakes. Use `--no-delete-files` or the config file instead. Quitting normally does not log you out. Use `--logout` to clear the session.

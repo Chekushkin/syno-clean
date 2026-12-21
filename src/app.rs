@@ -28,7 +28,7 @@ use crate::delete::{DeleteOptions, DeletePlan};
 use crate::error::Result;
 use crate::event::{AppEvent, ItemReport, OpKind, TaskOp, TaskRef};
 use crate::model::{Task, TaskFile, TaskList, VolumeUsage};
-use crate::ui::{dialog, table};
+use crate::ui::{dialog, dust, table};
 use crate::view::{self, View};
 
 /// Rows a `PageUp`/`PageDown` moves before the first frame has been drawn.
@@ -134,6 +134,35 @@ impl OpReport {
     }
 }
 
+/// A row whose task is gone, still on screen while it falls to dust.
+///
+/// **It is not a task any more.** It lives outside [`App::tasks`], so nothing
+/// can put the cursor on it, select it or aim a `d` at it.
+#[derive(Debug, Clone)]
+pub struct Ghost {
+    pub task: Task,
+    /// Whether the row was selected, so its first frame looks like its last
+    /// living one.
+    pub selected: bool,
+    /// How far through [`dust::FRAMES`] it is.
+    pub frame: u8,
+    /// Which *display* row it holds — see [`App::display_rows`].
+    row: usize,
+}
+
+/// One row of the table as drawn: a live task or a ghost holding its old place.
+#[derive(Debug, Clone, Copy)]
+pub enum DisplayRow<'a> {
+    /// A position in [`App::visible`].
+    Live(usize),
+    Ghost(&'a Ghost),
+}
+
+/// How many frames the storage band highlights a volume that gained space.
+const RECLAIM_FRAMES: u8 = 36;
+/// Frames per on or off phase of that highlight.
+const RECLAIM_BLINK: u8 = 6;
+
 /// The whole of the application state.
 #[derive(Debug, Clone)]
 pub struct App {
@@ -145,7 +174,7 @@ pub struct App {
     /// Cursor position **within the visible list**, not an index into
     /// [`App::tasks`].
     pub cursor: usize,
-    /// First visible table row.
+    /// First visible table row, counting ghosts ([`App::display_rows`]).
     ///
     /// Stored, because scrolling is edge-triggered: the window follows the
     /// cursor only when the cursor would leave it, and a window derived from
@@ -191,6 +220,22 @@ pub struct App {
     /// How full each volume is, as of the last successful storage read.
     /// Empty means "none has succeeded yet" — the band's whole existence test.
     pub storage: Vec<VolumeUsage>,
+    /// Whether deleted rows disintegrate or simply disappear.
+    animations: bool,
+    /// Deleted rows still falling apart, ordered by display row.
+    ghosts: Vec<Ghost>,
+    /// Tasks this run deleted since the last list arrived.
+    ///
+    /// The poll in flight when a task was deleted still lists it, and would put
+    /// the row back a moment after it turned to dust. Polls never overlap, so
+    /// only the **first** list to arrive afterwards can be that stale: this is
+    /// emptied by every list, and a task DSM still reports on the next one is
+    /// shown again.
+    just_deleted: HashSet<String>,
+    /// Whether files were deleted and no storage read has shown the space yet.
+    reclaim_pending: bool,
+    /// Volumes that just gained space, and the highlight's current frame.
+    reclaimed: Option<(Vec<String>, u8)>,
     /// Every file list that has arrived ([`AppEvent::TaskFiles`]), by task id.
     ///
     /// The poll carries none (see `download_station::LIST_ADDITIONAL`), so
@@ -279,6 +324,11 @@ impl Default for App {
             loaded: false,
             error: None,
             storage: Vec::new(),
+            animations: true,
+            ghosts: Vec::new(),
+            just_deleted: HashSet::new(),
+            reclaim_pending: false,
+            reclaimed: None,
             task_files: HashMap::new(),
             page_size: DEFAULT_PAGE_SIZE,
             refresh_requested: false,
@@ -333,6 +383,12 @@ impl App {
     /// Set what a confirmed delete may do (from the merged configuration).
     pub fn with_delete_options(mut self, options: DeleteOptions) -> Self {
         self.delete_options = options;
+        self
+    }
+
+    /// Turn the delete animation on or off (from the merged configuration).
+    pub fn with_animations(mut self, animations: bool) -> Self {
+        self.animations = animations;
         self
     }
 
@@ -414,6 +470,7 @@ impl App {
             // a band already drawn — a last known figure beats a hole.
             AppEvent::Storage(volumes) => {
                 if !volumes.is_empty() {
+                    self.note_reclaimed(&volumes);
                     self.storage = volumes;
                 }
             }
@@ -432,6 +489,8 @@ impl App {
                 self.set_status(format!("{} {done}/{total} · {}", op.label(), item.detail()));
                 if item.outcome.problem().is_some() {
                     self.op_problems.push(item);
+                } else if op == OpKind::Delete {
+                    self.remove_deleted(&item.id);
                 }
             }
             AppEvent::OpDone {
@@ -461,6 +520,162 @@ impl App {
                 }
             }
         }
+    }
+
+    // ---- the delete animation ------------------------------------------------
+
+    /// Take a task the NAS confirmed deleted off the table, leaving a ghost.
+    ///
+    /// Only ever called for a delete that **succeeded**: a row turning to dust
+    /// says the task is gone, so a failed, skipped or dry-run item must never
+    /// get here.
+    ///
+    /// Not while the confirmation dialog is open, for the reason
+    /// [`App::apply_tasks`] drops a refresh there; the next refresh takes the
+    /// row away instead.
+    fn remove_deleted(&mut self, id: &str) {
+        if self.mode == Mode::Confirm {
+            return;
+        }
+        let Some(index) = self.tasks.iter().position(|task| task.id == id) else {
+            return;
+        };
+
+        let visible = self.visible();
+        // Where the row is *drawn*, other ghosts included. Taking over exactly
+        // that place is what keeps every other row still until this one is gone.
+        let row = visible
+            .iter()
+            .position(|&i| i == index)
+            .map(|live| self.display_position(live, visible.len()));
+
+        self.preserving_cursor(|app| {
+            let task = app.tasks.remove(index);
+            let selected = app.selected.remove(&task.id);
+            app.just_deleted.insert(task.id.clone());
+            // A row a filter is hiding has nothing on screen to dissolve.
+            if let Some(row) = row
+                && app.animations
+            {
+                let at = app.ghosts.partition_point(|ghost| ghost.row < row);
+                app.ghosts.insert(
+                    at,
+                    Ghost {
+                        task,
+                        selected,
+                        frame: 0,
+                        row,
+                    },
+                );
+            }
+        });
+        self.reclaim_pending |= self.delete_options.delete_files;
+    }
+
+    /// Whether the event loop has frames to draw. `false` almost always, which
+    /// is what keeps an idle program from redrawing.
+    pub fn is_animating(&self) -> bool {
+        !self.ghosts.is_empty() || self.reclaimed.is_some()
+    }
+
+    /// Whether any deleted row is still on screen.
+    pub fn has_ghosts(&self) -> bool {
+        !self.ghosts.is_empty()
+    }
+
+    /// Move every running animation on by one frame.
+    pub fn advance_animation(&mut self) {
+        for ghost in &mut self.ghosts {
+            ghost.frame += 1;
+        }
+        // One at a time, because each gap that closes moves the rows below it.
+        while let Some(at) = self
+            .ghosts
+            .iter()
+            .position(|ghost| ghost.frame >= dust::FRAMES)
+        {
+            let gone = self.ghosts.remove(at);
+            for ghost in &mut self.ghosts[at..] {
+                ghost.row = ghost.row.saturating_sub(1);
+            }
+            // A gap closing above the window must not shift what is in it.
+            if gone.row < self.scroll {
+                self.scroll -= 1;
+            }
+            self.follow_cursor();
+        }
+
+        if let Some((_, frame)) = &mut self.reclaimed {
+            *frame += 1;
+            if *frame >= RECLAIM_FRAMES {
+                self.reclaimed = None;
+            }
+        }
+    }
+
+    /// The rows to draw, top to bottom, for `rows` visible tasks: each ghost at
+    /// the place it died, the live rows filling in around them.
+    pub fn display_rows(&self, rows: usize) -> Vec<DisplayRow<'_>> {
+        let mut display = Vec::with_capacity(rows + self.ghosts.len());
+        let mut live = 0..rows;
+        for ghost in &self.ghosts {
+            // A refresh may have shortened the list from under a ghost, so
+            // running out of live rows places it too.
+            while display.len() < ghost.row
+                && let Some(row) = live.next()
+            {
+                display.push(DisplayRow::Live(row));
+            }
+            display.push(DisplayRow::Ghost(ghost));
+        }
+        display.extend(live.map(DisplayRow::Live));
+        display
+    }
+
+    /// Where live row `live` is drawn once the ghosts are counted in.
+    fn display_position(&self, live: usize, rows: usize) -> usize {
+        if self.ghosts.is_empty() {
+            return live;
+        }
+        self.display_rows(rows)
+            .iter()
+            .position(|row| matches!(row, DisplayRow::Live(at) if *at == live))
+            .unwrap_or(live)
+    }
+
+    /// Start the storage band's highlight if this read shows the space a delete
+    /// freed.
+    ///
+    /// Driven by the volume's own free figure rather than by the size of what
+    /// was deleted: a share with the Recycle Bin enabled frees nothing, and
+    /// this must not claim otherwise.
+    fn note_reclaimed(&mut self, volumes: &[VolumeUsage]) {
+        if !self.reclaim_pending {
+            return;
+        }
+        let gained: Vec<String> = volumes
+            .iter()
+            .filter(|now| {
+                self.storage
+                    .iter()
+                    .any(|before| before.name == now.name && now.free > before.free)
+            })
+            .map(|volume| volume.name.clone())
+            .collect();
+        if gained.is_empty() {
+            return;
+        }
+        self.reclaim_pending = false;
+        if self.animations {
+            self.reclaimed = Some((gained, 0));
+        }
+    }
+
+    /// Whether the storage band should highlight `volume` on this frame.
+    pub fn is_volume_highlighted(&self, volume: &str) -> bool {
+        self.reclaimed.as_ref().is_some_and(|(names, frame)| {
+            (frame / RECLAIM_BLINK).is_multiple_of(2) && names.iter().any(|name| name == volume)
+        })
     }
 
     // ---- the results modal ---------------------------------------------------
@@ -530,11 +745,14 @@ impl App {
     ///    screen is a snapshot, and the user is reading it; changing the list
     ///    underneath would make the dialog describe something other than what
     ///    is about to happen.
-    pub fn apply_tasks(&mut self, tasks: Vec<Task>) {
+    pub fn apply_tasks(&mut self, mut tasks: Vec<Task>) {
         if self.mode == Mode::Confirm {
             tracing::debug!("dropping a refresh while the confirmation dialog is open");
             return;
         }
+
+        let just_deleted = std::mem::take(&mut self.just_deleted);
+        tasks.retain(|task| !just_deleted.contains(&task.id));
 
         self.preserving_cursor(|app| {
             app.tasks = tasks;
@@ -563,7 +781,7 @@ impl App {
 
     /// Give every task the poll left without a file list the one that has
     /// arrived for it, if any. A task with none stays `files_loaded == false`,
-    /// which is what makes a delete of it refuse rather than guess.
+    /// which is what makes a delete of it fetch the list first.
     fn merge_task_files(&mut self) {
         for task in &mut self.tasks {
             if let Some(files) = self.task_files.get(&task.id) {
@@ -683,7 +901,11 @@ impl App {
     /// what to *look* at; it is never an instruction to disarm rows that
     /// scrolled out of sight.
     fn change_view(&mut self, change: impl FnOnce(&mut View)) {
-        self.preserving_cursor(|app| change(&mut app.view));
+        self.preserving_cursor(|app| {
+            // A ghost's place is a row of the *old* view.
+            app.ghosts.clear();
+            change(&mut app.view);
+        });
     }
 
     /// Start editing the search query (`/`).
@@ -1018,6 +1240,12 @@ impl App {
                 delete_files = self.delete_options.delete_files,
                 "delete confirmed"
             );
+            // The first item can take a while on a busy NAS, and until it is
+            // done nothing else says the key press was taken.
+            if !self.delete_options.dry_run {
+                let plural = if plan.len() == 1 { "task" } else { "tasks" };
+                self.set_status(format!("deleting {} {plural}…", plan.len()));
+            }
             self.confirmed_delete = Some(plan);
         }
         self.confirm_scroll = 0;
@@ -1056,7 +1284,12 @@ impl App {
     /// must be `self.visible().len()`; passing anything else scrolls the table
     /// to a row that is not there.
     pub fn scroll_offset_for(&self, rows: usize, height: usize) -> usize {
-        table::scroll_offset(self.scroll, self.cursor, rows, height)
+        table::scroll_offset(
+            self.scroll,
+            self.display_position(self.cursor, rows),
+            rows + self.ghosts.len(),
+            height,
+        )
     }
 
     /// Re-seat the window around the cursor, in the height the last frame had.
@@ -1603,6 +1836,7 @@ mod tests {
     /// A per-item progress report for a task that succeeded.
     fn done_item(title: &str) -> ItemReport {
         ItemReport {
+            id: String::new(),
             title: title.to_string(),
             outcome: crate::event::ItemOutcome::Done("deleted".to_string()),
         }
@@ -1611,6 +1845,7 @@ mod tests {
     /// A per-item progress report for a task that failed, with its reason.
     fn failed_item(title: &str, why: &str) -> ItemReport {
         ItemReport {
+            id: String::new(),
             title: title.to_string(),
             outcome: crate::event::ItemOutcome::Failed(why.to_string()),
         }
@@ -1619,6 +1854,7 @@ mod tests {
     /// A per-item progress report for a task that was deliberately skipped.
     fn skipped_item(title: &str, why: &str) -> ItemReport {
         ItemReport {
+            id: String::new(),
             title: title.to_string(),
             outcome: crate::event::ItemOutcome::Skipped(why.to_string()),
         }
@@ -2514,12 +2750,12 @@ mod tests {
     }
 
     #[test]
-    fn a_delete_of_a_task_whose_file_list_has_not_arrived_is_skipped() {
+    fn a_task_whose_file_list_has_not_arrived_can_be_deleted_at_once() {
         let mut app = App::default();
         app.apply_event(AppEvent::Tasks(vec![polled("a")]));
         app.begin_delete();
         let plan = app.pending_delete().expect("a dialog opened");
-        assert!(plan.items[0].is_refused());
+        assert!(!plan.items[0].is_refused());
     }
 
     #[test]
@@ -2599,23 +2835,217 @@ mod tests {
 
     #[test]
     fn op_progress_leaves_the_task_list_and_the_selection_alone() {
-        // Reporting is reporting: an op event must not move the cursor or
-        // disarm a row while a batch is running.
+        // Reporting is reporting: short of a confirmed delete, an op event must
+        // not move the cursor or disarm a row while a batch is running.
         let mut app = app_with(4);
         app.cursor = 2;
         app.toggle_selection();
         let (tasks, cursor, selected) = (app.tasks.clone(), app.cursor, app.selected.clone());
 
+        // The selected row itself, by every outcome but a successful delete.
+        use crate::event::ItemOutcome::{Done, Failed, Skipped};
+        for (op, outcome) in [
+            (OpKind::Pause, Done("paused".to_string())),
+            (OpKind::Resume, Done("resumed".to_string())),
+            (OpKind::Delete, Failed("no".to_string())),
+            (OpKind::Delete, Skipped("dry run".to_string())),
+        ] {
+            app.apply_event(AppEvent::OpProgress {
+                op,
+                done: 1,
+                total: 4,
+                item: ItemReport {
+                    id: "id_002".to_string(),
+                    title: "task 002".to_string(),
+                    outcome,
+                },
+            });
+
+            assert_eq!(app.tasks, tasks);
+            assert_eq!(app.cursor, cursor);
+            assert_eq!(app.selected, selected);
+            assert!(!app.is_animating(), "nothing was deleted");
+        }
+    }
+
+    // ---- the delete animation ------------------------------------------------
+
+    fn deleted(app: &mut App, id: &str) {
         app.apply_event(AppEvent::OpProgress {
             op: OpKind::Delete,
             done: 1,
-            total: 4,
-            item: done_item("task 000"),
+            total: 1,
+            item: ItemReport {
+                id: id.to_string(),
+                ..done_item("whatever")
+            },
         });
+    }
 
-        assert_eq!(app.tasks, tasks);
-        assert_eq!(app.cursor, cursor);
-        assert_eq!(app.selected, selected);
+    /// The table top to bottom, a ghost in parentheses.
+    fn layout(app: &App) -> Vec<String> {
+        let visible = app.visible();
+        app.display_rows(visible.len())
+            .iter()
+            .map(|row| match row {
+                DisplayRow::Live(row) => app.tasks[visible[*row]].id.clone(),
+                DisplayRow::Ghost(ghost) => format!("({})", ghost.task.id),
+            })
+            .collect()
+    }
+
+    fn finish_animation(app: &mut App) {
+        for _ in 0..200 {
+            app.advance_animation();
+        }
+        assert!(!app.is_animating(), "every animation has to end");
+    }
+
+    #[test]
+    fn a_deleted_row_leaves_a_ghost_in_its_place_until_the_gap_closes() {
+        let mut app = app_with(4);
+        deleted(&mut app, "id_001");
+        assert_eq!(layout(&app), ["id_000", "(id_001)", "id_002", "id_003"]);
+        assert_eq!(app.tasks.len(), 3, "a ghost is not a task");
+
+        finish_animation(&mut app);
+        assert_eq!(layout(&app), ["id_000", "id_002", "id_003"]);
+    }
+
+    #[test]
+    fn overlapping_ghosts_each_keep_their_own_place() {
+        let mut app = app_with(5);
+        deleted(&mut app, "id_003");
+        app.advance_animation();
+        deleted(&mut app, "id_001");
+        app.advance_animation();
+        deleted(&mut app, "id_002");
+        let whole = ["id_000", "(id_001)", "(id_002)", "(id_003)", "id_004"];
+        assert_eq!(layout(&app), whole);
+
+        // The oldest goes first, and the others do not trade places over it.
+        for _ in 0..dust::FRAMES - 2 {
+            app.advance_animation();
+        }
+        assert_eq!(layout(&app), ["id_000", "(id_001)", "(id_002)", "id_004"]);
+        app.advance_animation();
+        assert_eq!(layout(&app), ["id_000", "(id_002)", "id_004"]);
+        app.advance_animation();
+        assert_eq!(layout(&app), ["id_000", "id_004"]);
+    }
+
+    #[test]
+    fn a_ghost_can_be_neither_the_cursor_nor_a_target() {
+        let mut app = app_with(3);
+        app.cursor = 1;
+        app.toggle_selection();
+        deleted(&mut app, "id_001");
+
+        assert!(app.selected.is_empty());
+        assert_eq!(app.cursor_task().expect("a row").id, "id_002");
+        app.toggle_select_all_visible();
+        assert!(!app.is_selected("id_001"));
+    }
+
+    #[test]
+    fn deleting_never_moves_a_row_or_loses_the_cursor_off_the_screen() {
+        // The last page is where it goes wrong: the ghost still takes a row, so
+        // a window measured in live rows would push the cursor off the bottom.
+        let mut app = app_with(20);
+        app.set_page_size(5);
+        app.cursor_to_last();
+        assert_eq!(app.scroll_offset(5), 15);
+        deleted(&mut app, "id_017");
+        assert_eq!(app.scroll_offset(5), 15);
+        assert_eq!(app.cursor_task().expect("a row").id, "id_019");
+        assert_eq!(layout(&app)[15..].last().expect("a row"), "id_019");
+
+        finish_animation(&mut app);
+        assert_eq!(app.scroll_offset(5), 14);
+    }
+
+    #[test]
+    fn a_gap_closing_above_the_window_does_not_shift_it() {
+        let mut app = app_with(20);
+        app.set_page_size(5);
+        for _ in 0..10 {
+            app.move_cursor(1);
+        }
+        let top = |app: &App| layout(app)[app.scroll_offset(5)].clone();
+        let before = top(&app);
+        deleted(&mut app, "id_000");
+        assert_eq!(top(&app), before);
+        finish_animation(&mut app);
+        assert_eq!(top(&app), before);
+    }
+
+    #[test]
+    fn the_poll_already_in_flight_cannot_bring_a_deleted_row_back() {
+        let mut app = app_with(3);
+        let stale = app.tasks.clone();
+        deleted(&mut app, "id_001");
+        app.apply_tasks(stale.clone());
+        assert_eq!(layout(&app), ["id_000", "(id_001)", "id_002"]);
+
+        // The next list was asked for after the delete. If the task is still in
+        // it, it exists, and hiding it would be a lie.
+        app.apply_tasks(stale);
+        assert_eq!(app.tasks.len(), 3);
+    }
+
+    #[test]
+    fn a_ghost_outlives_a_refresh_that_empties_the_list() {
+        let mut app = app_with(3);
+        deleted(&mut app, "id_002");
+        app.apply_tasks(Vec::new());
+        assert_eq!(layout(&app), ["(id_002)"]);
+        finish_animation(&mut app);
+        assert!(layout(&app).is_empty());
+    }
+
+    #[test]
+    fn changing_the_view_drops_the_ghosts() {
+        let mut app = app_with(3);
+        deleted(&mut app, "id_001");
+        app.toggle_sort_dir();
+        assert_eq!(layout(&app).len(), 2);
+    }
+
+    #[test]
+    fn with_animations_off_the_row_just_goes() {
+        let mut app = app_with(3).with_animations(false);
+        deleted(&mut app, "id_001");
+        assert_eq!(layout(&app), ["id_000", "id_002"]);
+        assert!(!app.is_animating());
+    }
+
+    #[test]
+    fn a_delete_reported_while_the_confirmation_is_open_leaves_the_table_alone() {
+        let mut app = app_with(3);
+        app.begin_delete();
+        deleted(&mut app, "id_001");
+        assert_eq!(app.tasks.len(), 3);
+    }
+
+    #[test]
+    fn the_storage_band_lights_up_only_when_a_delete_really_freed_space() {
+        let volume = |free| VolumeUsage {
+            name: "volume1".to_string(),
+            total: 100,
+            free,
+        };
+        let mut app = app_with(3);
+        app.apply_event(AppEvent::Storage(vec![volume(10)]));
+        app.apply_event(AppEvent::Storage(vec![volume(20)]));
+        assert!(!app.is_volume_highlighted("volume1"), "nothing was deleted");
+
+        deleted(&mut app, "id_001");
+        app.apply_event(AppEvent::Storage(vec![volume(20)]));
+        assert!(!app.is_volume_highlighted("volume1"), "nothing was freed");
+        app.apply_event(AppEvent::Storage(vec![volume(30)]));
+        assert!(app.is_volume_highlighted("volume1"));
+        finish_animation(&mut app);
+        assert!(!app.is_volume_highlighted("volume1"));
     }
 
     #[test]

@@ -100,7 +100,7 @@
 
 use crate::config::{DEFAULT_DELETE_FILES, ResolvedConfig};
 use crate::error::{Error, Result};
-use crate::model::{Task, TaskFile, TaskStatus};
+use crate::model::{Task, TaskFile, TaskStatus, TaskType};
 
 /// What a confirmed delete is allowed to do, resolved from the config and the
 /// CLI (`delete_files`, `--no-delete-files`, `--dry-run`).
@@ -312,6 +312,11 @@ pub enum ExpectedKind {
     /// against anything, and the call that would follow is a recursive delete,
     /// so it is refused — `--no-delete-files` still removes the task.
     Indeterminate,
+    /// **The file list has not been fetched yet**, so nothing is known about
+    /// the shape. Accepts nothing: [`plan_delete_ops`] puts an
+    /// [`Op::FetchFileList`] in front of such an item, which replaces this with
+    /// a real answer or fails the item with nothing touched.
+    NotFetched,
 }
 
 impl ExpectedKind {
@@ -327,7 +332,7 @@ impl ExpectedKind {
             ExpectedKind::Dir => is_dir,
             ExpectedKind::File => !is_dir,
             ExpectedKind::AnyFromTitle => true,
-            ExpectedKind::Indeterminate => false,
+            ExpectedKind::Indeterminate | ExpectedKind::NotFetched => false,
         }
     }
 
@@ -341,6 +346,7 @@ impl ExpectedKind {
             ExpectedKind::File => "a file",
             ExpectedKind::AnyFromTitle => "either a file or a directory",
             ExpectedKind::Indeterminate => "something its file list does not describe",
+            ExpectedKind::NotFetched => "something its unfetched file list would describe",
         }
     }
 }
@@ -442,20 +448,32 @@ pub fn resolve_delete_target(task: &Task) -> Result<ResolvedTarget> {
 /// recursively deleted instead. The old rule agreed with this one on 38 of 40
 /// only because a single-file torrent's title *is* its filename.
 fn resolve_name(task: &Task) -> Result<(String, ExpectedKind)> {
-    // The poll does not carry file lists; they arrive per task in the
-    // background. Until one has, the empty list is "not asked yet", and read
-    // as data it would resolve an HTTP task by title with no shape check and
-    // a `finished` torrent through the exception below. Refuse instead: the
-    // dialog shows it as SKIPPED, and the next `d` a moment later resolves it.
-    if !task.files_loaded {
-        return Err(Error::unsafe_path(
-            &task.title,
-            "its file list has not arrived from the NAS yet, so the shape to expect on \
-             disk is unknown; try again in a moment (or use --no-delete-files to remove \
-             the task without touching the volume)",
-        ));
-    }
+    validate_name(&task.title)?;
 
+    // The poll does not carry file lists; they arrive per task in the
+    // background, which on a NAS busy downloading can take minutes. The name
+    // does not depend on the list, so the path is already known; only the shape
+    // is not. Say exactly that — never read the empty list as data — and the
+    // executor fetches the list itself before it touches anything.
+    let expected_kind = if task.files_loaded {
+        kind_from_file_list(&task.title, &task.task_type, &task.status, &task.files)?
+    } else {
+        ExpectedKind::NotFetched
+    };
+    Ok((task.title.clone(), expected_kind))
+}
+
+/// The shape a **fetched** file list says to expect, or a refusal.
+///
+/// Shared by resolution, when the list had arrived by the time the dialog
+/// opened, and by the executor's [`Op::FetchFileList`], when it had not — so a
+/// late list is held to exactly the same rules.
+fn kind_from_file_list(
+    title: &str,
+    task_type: &TaskType,
+    status: &TaskStatus,
+    files: &[TaskFile],
+) -> Result<ExpectedKind> {
     // A loaded torrent always has a file list, so one arriving without it is an
     // anomaly. The path would still be `{destination}/{title}`, but nothing
     // corroborates the shape and nothing shows DSM had the metadata at all, so
@@ -465,24 +483,18 @@ fn resolve_name(task: &Task) -> Result<(String, ExpectedKind)> {
     // A `finished` torrent is the exception: DSM unloads it once seeding stops
     // and lists it with no `file` block, so it resolves like an HTTP download —
     // by title, with the existence check accepting either kind.
-    if task.files.is_empty()
-        && task.task_type.file_list_is_mandatory()
-        && task.status != TaskStatus::Finished
-    {
+    if files.is_empty() && task_type.file_list_is_mandatory() && *status != TaskStatus::Finished {
         return Err(Error::unsafe_path(
-            &task.title,
+            title,
             format!(
-                "this {} task reports no files, though a torrent always has a file list, \
+                "this {task_type} task reports no files, though a torrent always has a file list, \
                  so what it wrote cannot be confirmed; refusing to aim a recursive delete \
                  at it (use --no-delete-files to remove the task without touching the \
-                 volume)",
-                task.task_type
+                 volume)"
             ),
         ));
     }
-
-    validate_name(&task.title)?;
-    Ok((task.title.clone(), expected_kind_of(&task.files)))
+    Ok(expected_kind_of(files))
 }
 
 /// Guard the single path component a task's data lives under, before it is
@@ -580,6 +592,9 @@ pub enum Target {
 pub struct DeleteItem {
     pub id: String,
     pub title: String,
+    /// Decides whether an empty file list is an anomaly, for a list that is
+    /// only fetched once the delete runs.
+    pub task_type: TaskType,
     /// Task size as DSM reported it — what the user is told they will reclaim.
     pub size: u64,
     /// Bytes DSM says have been written, at snapshot time. Carried beside
@@ -645,6 +660,7 @@ impl DeleteItem {
         DeleteItem {
             id: task.id.clone(),
             title: task.title.clone(),
+            task_type: task.task_type.clone(),
             size: task.size,
             downloaded: task.downloaded,
             status: task.status.clone(),
@@ -665,6 +681,16 @@ impl DeleteItem {
             downloaded: self.downloaded,
             size: self.size,
         }
+    }
+
+    /// Take in the file list this item was snapshotted without.
+    ///
+    /// Only the expected *shape* changes. The path is the one the user read in
+    /// the dialog and never moves.
+    pub fn file_list_arrived(&mut self, files: &[TaskFile]) -> Result<()> {
+        self.expected_kind =
+            kind_from_file_list(&self.title, &self.task_type, &self.status, files)?;
+        Ok(())
     }
 
     /// The path to delete, or `None` when this item was refused.
@@ -743,6 +769,10 @@ impl DeletePlan {
 /// [`plan_delete_ops`] for why the order is what it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
+    /// Ask for the file list the snapshot was taken without, to learn what
+    /// should be at the path. **First**, so that a failure leaves the task
+    /// running and untouched.
+    FetchFileList,
     /// Stop the task, so Download Station is neither holding file handles nor
     /// re-creating directories underneath the delete.
     Pause,
@@ -756,6 +786,7 @@ impl Op {
     /// How the phase reads in a log line or a dry-run report.
     pub fn describe(&self) -> String {
         match self {
+            Op::FetchFileList => "check its file list".to_string(),
             Op::Pause => "pause the task".to_string(),
             Op::DeleteFiles(path) => format!("delete {path}"),
             Op::DeleteTask => "delete the DSM task".to_string(),
@@ -953,7 +984,12 @@ pub fn plan_delete_ops(item: &DeleteItem, options: DeleteOptions) -> Vec<Op> {
         return Vec::new();
     };
 
-    vec![Op::Pause, Op::DeleteFiles(path.to_string()), Op::DeleteTask]
+    let mut ops = Vec::with_capacity(4);
+    if item.expected_kind == ExpectedKind::NotFetched {
+        ops.push(Op::FetchFileList);
+    }
+    ops.extend([Op::Pause, Op::DeleteFiles(path.to_string()), Op::DeleteTask]);
+    ops
 }
 
 /// Whether this item will be acted on at all, given the session's options.
@@ -981,7 +1017,7 @@ pub fn ops_cancelled_by(ops: &[Op], failed_at: usize) -> &[Op] {
 mod tests {
     use super::*;
     use crate::config::ResolvedConfig;
-    use crate::model::TaskType;
+
     use crate::testutil::{fixture_task as task, fixture_tasks};
 
     /// The path half of [`resolve_delete_target`], which is all most of the
@@ -2297,11 +2333,10 @@ mod tests {
     }
 
     #[test]
-    fn a_task_whose_file_list_has_not_arrived_is_refused_whatever_its_shape() {
-        // The poll carries no file lists. An empty one read as data would
-        // resolve an HTTP task by title with no shape check, and a finished
-        // torrent through the title exception above — on a list nobody has
-        // fetched yet.
+    fn a_task_whose_file_list_has_not_arrived_fetches_it_before_anything_else() {
+        // The path is known without the list; the shape is not. An empty list
+        // read as data would accept whatever is at the path, so the item has to
+        // accept *nothing* until a real list has been taken in.
         for task in [
             bare(),
             Task {
@@ -2316,29 +2351,74 @@ mod tests {
                 files_loaded: false,
                 ..task
             };
-            let err = resolve_delete_target(&unloaded).expect_err("must refuse");
-            assert!(err.to_string().contains("not arrived"), "{err}");
-            assert!(err.to_string().contains("--no-delete-files"), "{err}");
+            let item = DeleteItem::for_task(&unloaded);
+            assert_eq!(item.expected_kind, ExpectedKind::NotFetched);
+            assert!(!item.expected_kind.accepts(true) && !item.expected_kind.accepts(false));
+            let path = item.path().expect("resolved").to_string();
+            assert_eq!(
+                plan_delete_ops(&item, DeleteOptions::default()),
+                [
+                    Op::FetchFileList,
+                    Op::Pause,
+                    Op::DeleteFiles(path),
+                    Op::DeleteTask
+                ]
+            );
         }
     }
 
     #[test]
-    fn an_unloaded_file_list_still_allows_a_task_only_delete() {
-        // The refusal protects a path; `--no-delete-files` uses none, so the
-        // row stays removable that way, like every other refusal.
+    fn a_late_file_list_is_held_to_the_same_rules_as_an_early_one() {
+        let late = |status: TaskStatus, files: Vec<TaskFile>| {
+            let task = Task {
+                task_type: TaskType::BitTorrent,
+                status,
+                files_loaded: false,
+                files: Vec::new(),
+                ..bare()
+            };
+            let mut item = DeleteItem::for_task(&task);
+            let path = item.path().map(str::to_string);
+            let result = item.file_list_arrived(&files).map(|()| item.expected_kind);
+            assert_eq!(item.path().map(str::to_string), path, "the path is fixed");
+
+            let early = resolve_delete_target(&Task {
+                files,
+                files_loaded: true,
+                ..task
+            });
+            assert_eq!(result.is_ok(), early.is_ok());
+            result.ok()
+        };
+
+        let downloading = TaskStatus::Downloading;
+        assert_eq!(
+            late(downloading.clone(), vec![file("Some.Release.mkv")]),
+            Some(ExpectedKind::File)
+        );
+        assert_eq!(
+            late(downloading.clone(), vec![file("a.mkv"), file("b.mkv")]),
+            Some(ExpectedKind::Dir)
+        );
+        assert_eq!(late(downloading, Vec::new()), None, "a torrent has files");
+        assert_eq!(
+            late(TaskStatus::Finished, Vec::new()),
+            Some(ExpectedKind::AnyFromTitle)
+        );
+    }
+
+    #[test]
+    fn an_unloaded_file_list_is_not_fetched_for_a_task_only_delete() {
+        // No path is used, so there is no shape to check.
         let item = DeleteItem::for_task(&Task {
             files_loaded: false,
             ..bare()
         });
-        assert!(item.is_refused());
-        assert!(!will_act(&item, DeleteOptions::default()));
-        assert!(will_act(
-            &item,
-            DeleteOptions {
-                delete_files: false,
-                ..DeleteOptions::default()
-            }
-        ));
+        let options = DeleteOptions {
+            delete_files: false,
+            ..DeleteOptions::default()
+        };
+        assert_eq!(plan_delete_ops(&item, options), [Op::DeleteTask]);
     }
 
     #[test]

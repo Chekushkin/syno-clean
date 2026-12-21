@@ -7,7 +7,24 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+- **A deleted row crumbles to dust.** When the NAS confirms a delete, the row falls
+  apart where it stood and the gap closes behind it. Failed, skipped and dry-run items
+  never do. Turn it off with `--no-animation`, `SYNO_CLEAN_ANIMATIONS=false` or
+  `animations = false`.
+- The storage band highlights a volume when a delete has really freed space on it.
+
+### Changed
+
+- A deleted task leaves the table as soon as its own delete is confirmed, rather than
+  at the refresh after the whole batch.
+
+### Fixed
+
+- **A download that was just added can be deleted straight away.** It used to be
+  skipped with "its file list has not arrived from the NAS yet", for minutes on a NAS
+  busy downloading. The delete now fetches that list itself, before it touches anything.
 
 ## [0.1.1] - 2026-12-21
 

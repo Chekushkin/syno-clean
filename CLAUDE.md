@@ -88,6 +88,7 @@ src/
     mod.rs                 frame layout and dispatch, terminal guard, panic hook
     table.rs               task table widget
     dialog.rs              confirmation modal, help overlay
+    dust.rs                one frame of a deleted row falling apart (pure)
   api/
     mod.rs
     client.rs              reqwest client, API discovery, envelope, sid handling, retry
@@ -127,7 +128,7 @@ library, where it is testable.
   `merge`. The default port follows the scheme (5001 https / 5000 http).
 - Boolean CLI flags are **one-way switches** — an unset `--insecure` never
   overrides a config `insecure = true`. `--insecure` and `--dry-run` can only
-  turn a setting on, `--no-delete-files` only off.
+  turn a setting on, `--no-delete-files` and `--no-animation` only off.
 - `refresh_secs = 0` is **rejected**, not clamped: a zero-second poll would
   hammer the NAS and is far more likely a typo than an intent.
 - An unparseable env value (`SYNO_CLEAN_PORT=abc`) is an error naming the
@@ -371,11 +372,14 @@ needs must be `info!` or higher. `--log-file` changes only *where* the file goes
 - **`Task::files_loaded` separates "no files" from "not asked yet".** The
   parser sets it; `list_tasks` and `task_info` clear it, since they never ask.
   `App` keeps every list that has arrived (`App::task_files`, pruned to live
-  ids) and merges it into each refreshed list. **`resolve_name` refuses an
-  unloaded task before any other rule runs.** An empty list read as data would
-  resolve an HTTP task by title with no shape check, and a finished torrent
-  through the title exception. The row shows as SKIPPED until its list
-  arrives, and `--no-delete-files` still removes it.
+  ids) and merges it into each refreshed list. **An unloaded list is
+  never read as data**: that would accept whatever is at the path. The path
+  does not depend on the list, so `resolve_name` still resolves it, with
+  `ExpectedKind::NotFetched`, which accepts nothing. `plan_delete_ops` then puts
+  `Op::FetchFileList` **first**, and `delete::kind_from_file_list` holds the late
+  list to the same rules as an early one. A failed fetch fails the item before
+  anything is paused. This used to refuse the row, but on a NAS busy downloading
+  the background queue takes minutes to reach a new task.
 
 ### The task-list fixture
 
@@ -586,6 +590,7 @@ deleted.
 
 | Task status | Ordering |
 |---|---|
+| *any, file list not fetched yet* | fetch the file list, then as below |
 | Downloading, Seeding, Waiting, Finishing, HashChecking, Extracting, FilehostingWaiting, `Unknown(_)` | pause → confirm paused → delete files → delete task |
 | Paused, Finished, Error | delete files → delete task |
 
@@ -904,6 +909,31 @@ A one-row band between the title bar and the table, one segment per volume:
   (`GAUGE_FILLED`/`GAUGE_EMPTY`) must stay **single-cell** — nothing asserts it,
   since this feature ships without tests.
 
+### The delete animation (`ui::dust`, `App::remove_deleted`)
+
+- **Only a confirmed delete turns to dust** (`OpKind::Delete` with
+  `ItemOutcome::Done`). The animation is a claim that the task is gone, so a
+  failed, skipped or dry-run item must never reach `App::remove_deleted`.
+- **A dying row is a `Ghost`, not a task.** The task leaves `App::tasks` at once,
+  so the cursor, `a` and `d` cannot reach it. That is why the ghost is a separate
+  list and not a flag on `Task`.
+- **The table is laid out in *display* rows** (`App::display_rows`): live rows
+  with each ghost holding the place it died in. `App::scroll` and
+  `scroll_offset_for` count display rows, `App::cursor` still counts live ones.
+  Measuring the window in live rows would push the cursor off the bottom of the
+  last page while a ghost is on screen.
+- **`App::just_deleted` hides a deleted id from exactly one list.** The poll in
+  flight during a delete still lists the task and would bring the row back.
+  Polls never overlap, so only the first list afterwards can be that stale. Do
+  not make it permanent: a task DSM still reports on the next list exists.
+- **The clock is in `main`, the frame number in `App`.** `event_loop` ticks at
+  `FRAME_INTERVAL` only while `App::is_animating`, so an idle table draws
+  nothing. The interval lives outside the loop: re-created per iteration, a held
+  `j` would starve it.
+- **Never print "N GiB freed".** A share with the Recycle Bin enabled frees
+  nothing. The storage band's highlight is driven by the volume's own free
+  figure going up after a delete, for the same reason.
+
 ### The delete confirmation (`ui::dialog`, `App::begin_delete`)
 
 - **`d` never deletes.** It snapshots (`DeletePlan::snapshot`) the target and
@@ -1138,7 +1168,8 @@ the project. Rendering is also covered far beyond the original intent, because
 mode, alternate screen, panic hook), live HTTP against DSM.
 
 **The storage band is the one recorded hole in the "Tested" list** — it ships
-with no tests at all, by explicit user waiver (see Known gaps).
+with no tests, by explicit user waiver (see Known gaps), except for when its
+reclaimed-space highlight fires.
 
 Rules that keep the suite honest:
 

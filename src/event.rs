@@ -464,7 +464,8 @@ fn start_file_fetch(
 /// Deliver a finished file-list fetch. Returns whether the channel is still
 /// open. A failure is logged and **reports nothing**, like the storage read:
 /// the task poll owns the error banner, and the affected tasks are simply
-/// asked about again after [`FILES_RETRY`] — their deletes refuse meanwhile.
+/// asked about again after [`FILES_RETRY`]; a delete meanwhile fetches its own
+/// ([`file_list_of`]).
 async fn finish_file_fetch(
     joined: std::result::Result<FileFetch, tokio::task::JoinError>,
     schedule: &mut FileListSchedule,
@@ -741,13 +742,16 @@ impl ItemOutcome {
 /// without parsing its own status text back out again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemReport {
+    /// The task's id. Titles repeat; this is what finds the row.
+    pub id: String,
     pub title: String,
     pub outcome: ItemOutcome,
 }
 
 impl ItemReport {
-    fn new(title: impl Into<String>, outcome: ItemOutcome) -> Self {
+    fn new(id: &str, title: &str, outcome: ItemOutcome) -> Self {
         ItemReport {
+            id: id.to_string(),
             title: title.into(),
             outcome,
         }
@@ -808,7 +812,7 @@ async fn run_delete(ops: OpContext, plan: DeletePlan, options: DeleteOptions) {
             op: OpKind::Delete,
             done: index + 1,
             total,
-            item: ItemReport::new(&item.title, outcome.clone()),
+            item: ItemReport::new(&item.id, &item.title, outcome.clone()),
         };
         if ops.tx.send(progress).await.is_err() {
             // The UI has gone. Finishing the batch would be work nobody can see
@@ -849,6 +853,8 @@ async fn delete_one(
         );
     }
 
+    // Owned, because a file list fetched below settles what to expect at the path.
+    let mut item = item.clone();
     let mut files_were_already_gone = false;
     // Filled in by the pause phase, which seeds the fold with the snapshot on
     // `item` and then folds in the task's *current* state, read one instant
@@ -860,7 +866,7 @@ async fn delete_one(
     let mut live: Option<PauseRead> = None;
 
     for (index, op) in ops.iter().enumerate() {
-        match run_op(client, item, op, options, deleted, &mut live).await {
+        match run_op(client, &mut item, op, options, deleted, &mut live).await {
             OpOutcome::Done => {}
             OpOutcome::NothingThere => files_were_already_gone = true,
             OpOutcome::Failed(why) => {
@@ -1238,6 +1244,38 @@ fn payload_for_file_phase(live: Option<&PauseRead>, item: &DeleteItem) -> Payloa
     live.map_or_else(|| item.payload_state(), PauseRead::payload)
 }
 
+/// How often a delete asks for a file list before giving up on the item.
+///
+/// Twice, because a NAS that is busy downloading — exactly when a task's list is
+/// still missing — was seen taking longer than one whole request timeout.
+/// Public: each attempt is a round trip `main`'s quit-time grace has to cover.
+pub const FILE_LIST_ATTEMPTS: u64 = 2;
+
+/// One task's file list, for a delete that cannot wait its turn in the
+/// background queue ([`FileListSchedule`]).
+///
+/// No entry for the id is an **error**, never an empty list: an empty list is
+/// something DSM said, and for some tasks it authorizes a delete.
+async fn file_list_of(client: &SynoClient, id: &str) -> Result<Vec<TaskFile>> {
+    let ids = [id.to_string()];
+    let mut attempt = 1;
+    let answer = loop {
+        match download_station::task_files(client, &ids).await {
+            Ok(answer) => break answer,
+            Err(err) if attempt < FILE_LIST_ATTEMPTS => {
+                tracing::warn!(id, %err, "fetching the file list for a delete failed; retrying");
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    };
+    tracing::info!(id, "fetched the file list for a delete");
+    answer
+        .into_iter()
+        .find_map(|(answered, files)| (answered == id).then_some(files))
+        .ok_or_else(|| Error::operation_failed("DSM reported nothing for this task"))
+}
+
 /// Carry out one phase.
 ///
 /// `live` is the pause phase's output and the file phase's input: what DSM said
@@ -1246,13 +1284,33 @@ fn payload_for_file_phase(live: Option<&PauseRead>, item: &DeleteItem) -> Payloa
 /// [`PauseRead`].
 async fn run_op(
     client: &SynoClient,
-    item: &DeleteItem,
+    item: &mut DeleteItem,
     op: &Op,
     options: DeleteOptions,
     deleted: &DeletedPaths,
     live: &mut Option<PauseRead>,
 ) -> OpOutcome {
     match op {
+        Op::FetchFileList => {
+            if options.dry_run {
+                tracing::info!(id = %item.id, "dry run: would fetch the task's file list");
+                return OpOutcome::Done;
+            }
+            let files = match file_list_of(client, &item.id).await {
+                Ok(files) => files,
+                Err(err) => {
+                    return OpOutcome::Failed(format!(
+                        "could not get its file list, so nothing was touched: {err}"
+                    ));
+                }
+            };
+            match item.file_list_arrived(&files) {
+                Ok(()) => OpOutcome::Done,
+                Err(Error::UnsafePath { reason, .. }) => OpOutcome::Failed(reason),
+                Err(err) => OpOutcome::Failed(err.to_string()),
+            }
+        }
+
         Op::Pause => {
             if options.dry_run {
                 tracing::info!(id = %item.id, "dry run: would pause the task");
@@ -1675,7 +1733,7 @@ async fn run_task_op(ops: OpContext, op: TaskOp, tasks: Vec<TaskRef>, dry_run: b
             op: kind,
             done: index + 1,
             total,
-            item: ItemReport::new(&task.title, outcome.clone()),
+            item: ItemReport::new(&task.id, &task.title, outcome.clone()),
         };
         if ops.tx.send(progress).await.is_err() {
             tracing::debug!("the event channel closed mid-batch; stopping");
@@ -2192,6 +2250,7 @@ mod tests {
         let item = DeleteItem {
             id: "dbid_001".to_string(),
             title: "Corrupted.Plan".to_string(),
+            task_type: crate::model::TaskType::BitTorrent,
             size: 1024,
             downloaded: 1024,
             status: crate::model::TaskStatus::Finished,

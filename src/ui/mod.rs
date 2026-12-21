@@ -19,6 +19,7 @@
 //! The modals live in [`dialog`]; the task table is [`table`].
 
 pub mod dialog;
+pub mod dust;
 pub mod table;
 
 use std::io::{self, Stdout, stdout};
@@ -38,7 +39,6 @@ use ratatui::widgets::{Block, Padding, Paragraph};
 
 use crate::app::{App, Mode};
 use crate::format;
-use crate::model::VolumeUsage;
 use crate::view::{StatusFilter, View};
 
 /// The backend this program draws on: crossterm over stdout.
@@ -243,11 +243,12 @@ pub fn render(frame: &mut Frame, app: &App) {
     // even with storage to show.
     if storage.height > 0 {
         frame.render_widget(
-            Paragraph::new(storage_line(&app.storage, usize::from(storage.width))),
+            Paragraph::new(storage_line(app, usize::from(storage.width))),
             storage,
         );
     }
-    if visible.is_empty() {
+    // The last row still gets to fall apart before the empty state replaces it.
+    if visible.is_empty() && !app.has_ghosts() {
         frame.render_widget(empty_state(app), body);
     } else {
         table::render(frame, app, body, &visible);
@@ -329,13 +330,13 @@ fn render_title_bar(
 /// [`format::truncate_ellipsis`] (which drops the colour — re-deriving the cut
 /// inside styled spans isn't worth it at that width). All widths via
 /// [`format::display_width`].
-fn storage_line(volumes: &[VolumeUsage], width: usize) -> Line<'static> {
-    let full = storage_spans(volumes, true);
+fn storage_line(app: &App, width: usize) -> Line<'static> {
+    let full = storage_spans(app, true);
     if spans_width(&full) <= width {
         return Line::from(full);
     }
 
-    let trimmed = storage_spans(volumes, false);
+    let trimmed = storage_spans(app, false);
     if spans_width(&trimmed) <= width {
         return Line::from(trimmed);
     }
@@ -346,9 +347,9 @@ fn storage_line(volumes: &[VolumeUsage], width: usize) -> Line<'static> {
 
 /// The band as styled spans, with or without each segment's size tail. The two
 /// runs are built separately so only the occupied part carries colour.
-fn storage_spans(volumes: &[VolumeUsage], with_tail: bool) -> Vec<Span<'static>> {
+fn storage_spans(app: &App, with_tail: bool) -> Vec<Span<'static>> {
     let mut spans: Vec<Span<'static>> = Vec::new();
-    for volume in volumes {
+    for volume in &app.storage {
         if !spans.is_empty() {
             spans.push(Span::raw(STORAGE_SEPARATOR));
         }
@@ -365,14 +366,24 @@ fn storage_spans(volumes: &[VolumeUsage], with_tail: bool) -> Vec<Span<'static>>
             Style::default().fg(storage_colour(fraction)),
         ));
         spans.push(Span::raw(free));
-        spans.push(Span::raw(format!("] {}", format::percent(fraction))));
+        spans.push(Span::raw("] "));
+        // Both figures, so the highlight survives the tail being dropped.
+        let figures = if app.is_volume_highlighted(&volume.name) {
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        } else {
+            Style::default()
+        };
+        spans.push(Span::styled(format::percent(fraction), figures));
 
         if with_tail {
-            spans.push(Span::raw(format!(
-                "  {} free of {}",
-                format::bytes(volume.free),
-                format::bytes(volume.total)
-            )));
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(
+                format!("{} free", format::bytes(volume.free)),
+                figures,
+            ));
+            spans.push(Span::raw(format!(" of {}", format::bytes(volume.total))));
         }
     }
     spans
@@ -1446,6 +1457,7 @@ mod tests {
             done: 1,
             total: 2,
             item: crate::event::ItemReport {
+                id: String::new(),
                 title: "Broken.Release.2019.720p".to_string(),
                 outcome: crate::event::ItemOutcome::Failed(
                     "nothing at /downloads/Broken.Release.2019.720p, but this task has finished \
@@ -1460,6 +1472,7 @@ mod tests {
             done: 2,
             total: 2,
             item: crate::event::ItemReport {
+                id: String::new(),
                 title: "Mixed.Root.Release".to_string(),
                 outcome: crate::event::ItemOutcome::Skipped(
                     "the task's 3 files share no single top-level directory".to_string(),
