@@ -9,10 +9,17 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 Nothing yet.
 
-## [0.1.0] - unreleased
+## [0.1.0] - 2026-12-21
 
 ### Fixed
 
+- **A finished torrent can have its files deleted.** DSM unloads a torrent once it
+  stops seeding and then lists it with no file list at all, which every `finished`
+  BitTorrent task on a real DSM 7 NAS did. The resolver refused all of them as
+  anomalies. A finished torrent now resolves by its title like an HTTP download, and
+  the existence check accepts either a file or a directory there. A torrent that is
+  still loaded and reports no file list is still refused.
+- The yanked `chacha20` 0.10.1 is replaced by 0.10.2 in `Cargo.lock`.
 - **A stale session is recovered instead of failing every request.** Download
   Station answers a dead `_sid` with DSM **105** ("insufficient user privilege"),
   not the documented 119, so the transparent re-login never fired and a cached
@@ -57,9 +64,6 @@ Nothing yet.
 First release. Everything below is the initial implementation; there is no previous
 version to have changed anything from.
 
-<!-- Replace "unreleased" with the ISO date when v0.1.0 is tagged. The release
-     workflow reads this section verbatim for the GitHub release notes, so keep the
-     "## [0.1.0]" heading prefix intact. -->
 
 ### Added
 
@@ -103,9 +107,9 @@ version to have changed anything from.
   that will be freed; confirming removes the files through File Station and the task
   through Download Station. Cancel holds the focus when the dialog opens, so a reflexive
   `Enter` cancels; `y` is the one-key confirm.
-- Delete-path resolution that **refuses rather than guesses**: a torrent whose file list
-  has no single common top-level component — or which reports no file list at all, which
-  for a torrent is an anomaly — is skipped and reported, never resolved from its title.
+- Delete-path resolution that **refuses rather than guesses**: the path is
+  `{destination}/{title}`, and the file list says what shape to expect there. A
+  torrent that is still loaded but reports no file list is skipped and reported.
 - Syntactic path guards rejecting a path that is empty, relative, the filesystem root, a
   share root, or that contains a `.`/`..` component, an empty or whitespace-only
   component, or a control character — each of which could otherwise turn into a
