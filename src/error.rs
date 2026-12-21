@@ -17,6 +17,8 @@
 
 use std::fmt;
 
+use crate::api::client::{CONNECT_TIMEOUT, REQUEST_TIMEOUT};
+
 /// Crate-wide result alias.
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -143,8 +145,53 @@ impl From<reqwest::Error> for Error {
 /// crate**, rather than at each of the places that render one: there is no
 /// second copy of the rule to forget. The scheme, host and path survive, which
 /// is the half that says which endpoint failed.
+///
+/// **The cause is appended**, because reqwest's own text stops at "error
+/// sending request for url (…)" and leaves the reason in the `source()` chain.
+/// That one line is all the footer and the log ever showed, so a NAS taking
+/// longer than [`REQUEST_TIMEOUT`] to answer read exactly like one that was
+/// unreachable. A timeout is spelled out with the bound it ran into; anything
+/// else gets the innermost source's text.
 fn http_message(err: &reqwest::Error) -> String {
-    redact_query(&err.to_string(), err.url())
+    let cause = if err.is_timeout() {
+        Some(timeout_cause(err.is_connect()))
+    } else {
+        root_cause(err)
+    };
+    let text = with_cause(&err.to_string(), cause.as_deref());
+    redact_query(&text, err.url())
+}
+
+/// What a timeout ran into, in words: the handshake bound and the whole-request
+/// bound are different numbers, and naming the wrong one sends the reader after
+/// the wrong problem.
+fn timeout_cause(connect: bool) -> String {
+    if connect {
+        format!("could not connect within {} s", CONNECT_TIMEOUT.as_secs())
+    } else {
+        format!(
+            "timed out: the NAS took longer than {} s to answer",
+            REQUEST_TIMEOUT.as_secs()
+        )
+    }
+}
+
+/// The innermost `source()` of an error, which is where the actual reason
+/// (`Connection refused`, a certificate complaint) lives.
+fn root_cause(err: &(dyn std::error::Error + 'static)) -> Option<String> {
+    let mut source = err.source()?;
+    while let Some(next) = source.source() {
+        source = next;
+    }
+    Some(source.to_string())
+}
+
+/// `text: cause`, unless the cause is empty or already said.
+fn with_cause(text: &str, cause: Option<&str>) -> String {
+    match cause.map(str::trim) {
+        Some(cause) if !cause.is_empty() && !text.contains(cause) => format!("{text}: {cause}"),
+        _ => text.to_string(),
+    }
 }
 
 /// [`http_message`] with the URL passed in, so the substitution is testable
@@ -735,6 +782,41 @@ mod tests {
         assert!(!rendered.contains("_sid"), "{rendered}");
         assert!(!rendered.contains("SECRET"), "{rendered}");
         assert!(rendered.contains("127.0.0.1:1"), "{rendered}");
+        // The reason, not just "error sending request": it lives in the
+        // `source()` chain, which reqwest's own text leaves out.
+        assert!(rendered.contains("refused"), "{rendered}");
+    }
+
+    #[test]
+    fn a_cause_is_appended_once_and_only_when_it_says_something() {
+        let base = "error sending request for url (https://nas.local:5001/webapi/x.cgi)";
+        assert_eq!(
+            with_cause(base, Some("Connection refused")),
+            format!("{base}: Connection refused")
+        );
+        assert_eq!(with_cause(base, None), base);
+        assert_eq!(with_cause(base, Some("  ")), base);
+        // Already in reqwest's own text: not repeated.
+        assert_eq!(with_cause(base, Some("error sending request")), base);
+    }
+
+    #[test]
+    fn a_timeout_names_the_bound_it_ran_into() {
+        // The poll that prompted this: DSM taking ~45 s to build the `file`
+        // block rendered as a bare "error sending request", indistinguishable
+        // from an unreachable NAS.
+        let request = timeout_cause(false);
+        assert!(request.contains("timed out"), "{request}");
+        assert!(
+            request.contains(&format!("{} s", REQUEST_TIMEOUT.as_secs())),
+            "{request}"
+        );
+        let connect = timeout_cause(true);
+        assert!(
+            connect.contains(&format!("{} s", CONNECT_TIMEOUT.as_secs())),
+            "{connect}"
+        );
+        assert_ne!(request, connect);
     }
 
     #[test]

@@ -280,6 +280,21 @@ pub struct Task {
     /// `delete.rs` owns the normalization.
     pub destination: String,
     pub files: Vec<TaskFile>,
+    /// Whether [`Task::files`] is DSM's answer or merely absent.
+    ///
+    /// The live poll leaves the `file` block out — on a real NAS it took DSM
+    /// up to ~48 s to build, past the 30 s request timeout, so asking for it
+    /// every tick blanked the table — and fetches it per task in the background
+    /// instead (`event::spawn_poller`). Until that answer arrives the list is
+    /// empty *because nobody asked*, which is not the same claim as "this task
+    /// has no files": an empty list resolves a non-torrent by title with no
+    /// shape check, so `delete::resolve_delete_target` refuses an unloaded one
+    /// outright rather than read the empty list as data.
+    ///
+    /// The parser sets it (`From<RawTask>`): a response parsed here says
+    /// whatever it says. The two calls that never ask for `file`
+    /// (`download_station::list_tasks` / `task_info`) clear it.
+    pub files_loaded: bool,
     pub seeders: u32,
     pub leechers: u32,
     /// Unix seconds, when DSM supplied one.
@@ -434,6 +449,7 @@ impl From<RawTask> for Task {
             upload_speed: transfer.speed_upload,
             destination: detail.destination,
             files: file,
+            files_loaded: true,
             seeders: detail.connected_seeders,
             leechers: detail.connected_leechers,
             create_time: detail.create_time,

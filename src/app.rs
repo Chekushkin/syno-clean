@@ -17,7 +17,7 @@
 //!   [`App::cursor`] is a position in the *visible* list and is reconciled by
 //!   ID in [`App::apply_tasks`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -27,7 +27,7 @@ use crate::api::download_station::DS_TASK_API;
 use crate::delete::{DeleteOptions, DeletePlan};
 use crate::error::Result;
 use crate::event::{AppEvent, ItemReport, OpKind, TaskOp, TaskRef};
-use crate::model::{Task, TaskList, VolumeUsage};
+use crate::model::{Task, TaskFile, TaskList, VolumeUsage};
 use crate::ui::{dialog, table};
 use crate::view::{self, View};
 
@@ -191,6 +191,13 @@ pub struct App {
     /// How full each volume is, as of the last successful storage read.
     /// Empty means "none has succeeded yet" — the band's whole existence test.
     pub storage: Vec<VolumeUsage>,
+    /// Every file list that has arrived ([`AppEvent::TaskFiles`]), by task id.
+    ///
+    /// The poll carries none (see `download_station::LIST_ADDITIONAL`), so
+    /// each [`App::apply_tasks`] would otherwise wipe what the background fetch
+    /// delivered. Merged back into every refreshed list, and pruned to the
+    /// tasks that still exist.
+    task_files: HashMap<String, Vec<TaskFile>>,
     /// How far `PageUp`/`PageDown` jump: the height of the table body, as of
     /// the last frame. See [`DEFAULT_PAGE_SIZE`].
     page_size: usize,
@@ -272,6 +279,7 @@ impl Default for App {
             loaded: false,
             error: None,
             storage: Vec::new(),
+            task_files: HashMap::new(),
             page_size: DEFAULT_PAGE_SIZE,
             refresh_requested: false,
             search_backup: None,
@@ -409,6 +417,7 @@ impl App {
                     self.storage = volumes;
                 }
             }
+            AppEvent::TaskFiles(files) => self.apply_task_files(files),
             AppEvent::OpProgress {
                 op,
                 done,
@@ -531,13 +540,37 @@ impl App {
             app.tasks = tasks;
             let live: HashSet<&str> = app.tasks.iter().map(|task| task.id.as_str()).collect();
             app.selected.retain(|id| live.contains(id.as_str()));
+            app.task_files.retain(|id, _| live.contains(id.as_str()));
         });
+        self.merge_task_files();
 
         // The first list to arrive is what separates "the NAS has no tasks"
         // from "nothing has come back yet"; see `ui::empty_state`.
         self.loaded = true;
         // A tick that got through is the proof the last failure has passed.
         self.clear_error();
+    }
+
+    /// File lists from the background fetch.
+    ///
+    /// Applied even in `Mode::Confirm`, unlike `Tasks`: the open dialog's plan
+    /// is an owned snapshot, so filling in `App::tasks` cannot change what it
+    /// shows — it only lets the *next* `d` resolve a task this one skipped.
+    pub fn apply_task_files(&mut self, files: Vec<(String, Vec<TaskFile>)>) {
+        self.task_files.extend(files);
+        self.merge_task_files();
+    }
+
+    /// Give every task the poll left without a file list the one that has
+    /// arrived for it, if any. A task with none stays `files_loaded == false`,
+    /// which is what makes a delete of it refuse rather than guess.
+    fn merge_task_files(&mut self) {
+        for task in &mut self.tasks {
+            if let Some(files) = self.task_files.get(&task.id) {
+                task.files = files.clone();
+                task.files_loaded = true;
+            }
+        }
     }
 
     /// Run `change`, then put the cursor back on the task it was on.
@@ -1552,6 +1585,7 @@ mod tests {
             upload_speed: 0,
             destination: "downloads".to_string(),
             files: Vec::new(),
+            files_loaded: true,
             seeders: 0,
             leechers: 0,
             create_time: None,
@@ -2425,6 +2459,83 @@ mod tests {
         app.apply_event(AppEvent::Tasks(vec![task("id_009", "brand new", 0)]));
         assert_eq!(app.tasks.len(), 1);
         assert_eq!(cursor_id(&app), Some("id_009"));
+    }
+
+    // ---- file lists from the background fetch -----------------------------
+
+    /// A task as the live poll delivers it: no file list, and marked so.
+    fn polled(id: &str) -> Task {
+        Task {
+            files_loaded: false,
+            ..task(id, id, 0)
+        }
+    }
+
+    fn files(names: &[&str]) -> Vec<TaskFile> {
+        crate::testutil::fixture_task("dbid_001")
+            .files
+            .into_iter()
+            .zip(names)
+            .map(|(file, name)| TaskFile {
+                filename: (*name).to_string(),
+                ..file
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_arrived_file_list_fills_in_its_task_and_survives_the_next_poll() {
+        let mut app = App::default();
+        app.apply_event(AppEvent::Tasks(vec![polled("a"), polled("b")]));
+        assert!(app.tasks.iter().all(|t| !t.files_loaded));
+
+        let list = files(&["Some.Release/x.mkv"]);
+        app.apply_event(AppEvent::TaskFiles(vec![("a".to_string(), list.clone())]));
+        assert!(app.tasks[0].files_loaded);
+        assert_eq!(app.tasks[0].files, list);
+        assert!(!app.tasks[1].files_loaded, "b's list has not arrived");
+
+        // The next poll carries no file lists; what arrived must not be lost.
+        app.apply_event(AppEvent::Tasks(vec![polled("a"), polled("b")]));
+        assert!(app.tasks[0].files_loaded);
+        assert_eq!(app.tasks[0].files, list);
+        assert!(!app.tasks[1].files_loaded);
+    }
+
+    #[test]
+    fn a_vanished_tasks_file_list_is_forgotten() {
+        let mut app = App::default();
+        app.apply_event(AppEvent::Tasks(vec![polled("a")]));
+        app.apply_event(AppEvent::TaskFiles(vec![("a".to_string(), files(&["x"]))]));
+        app.apply_event(AppEvent::Tasks(Vec::new()));
+        // An id DSM reuses must not inherit the old task's list.
+        app.apply_event(AppEvent::Tasks(vec![polled("a")]));
+        assert!(!app.tasks[0].files_loaded);
+    }
+
+    #[test]
+    fn a_delete_of_a_task_whose_file_list_has_not_arrived_is_skipped() {
+        let mut app = App::default();
+        app.apply_event(AppEvent::Tasks(vec![polled("a")]));
+        app.begin_delete();
+        let plan = app.pending_delete().expect("a dialog opened");
+        assert!(plan.items[0].is_refused());
+    }
+
+    #[test]
+    fn file_lists_land_under_an_open_dialog_without_changing_its_plan() {
+        let mut app = App::default();
+        app.apply_event(AppEvent::Tasks(vec![polled("a")]));
+        app.begin_delete();
+        let before = format!("{:?}", app.pending_delete());
+
+        app.apply_event(AppEvent::TaskFiles(vec![(
+            "a".to_string(),
+            files(&["Some.Release/x.mkv"]),
+        )]));
+
+        assert_eq!(format!("{:?}", app.pending_delete()), before);
+        assert!(app.tasks[0].files_loaded, "the next `d` resolves it");
     }
 
     // ---- the non-fatal error banner ----------------------------------------

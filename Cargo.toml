@@ -1,6 +1,6 @@
 [package]
 name = "syno-clean"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 authors = ["Chekushkin <edchekushkin@gmail.com>"]
 description = "Terminal UI for reviewing Synology Download Station tasks and deleting both the task and the files it left on the volume"

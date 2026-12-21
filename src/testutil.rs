@@ -60,6 +60,7 @@ pub fn bare_task() -> Task {
         upload_speed: 0,
         destination: "downloads".to_string(),
         files: Vec::new(),
+        files_loaded: true,
         seeders: 0,
         leechers: 0,
         create_time: None,

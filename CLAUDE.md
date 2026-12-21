@@ -212,6 +212,13 @@ needs must be `info!` or higher. `--log-file` changes only *where* the file goes
   The `Error::Io` reuse has **one spelling each**: `Error::operation_failed(msg)`
   and `Error::timed_out(msg)` in `error.rs`. Three sites reached for it
   independently before, and hand-rolling a fourth is how the kinds drift.
+- **A transport error names its cause.** reqwest's own text stops at "error
+  sending request for url (…)" and leaves the reason in the `source()` chain.
+  `error::http_message` appends that reason: a timeout is spelled out with the
+  bound it hit (`CONNECT_TIMEOUT` or `REQUEST_TIMEOUT`), and any other error
+  gets the innermost source's text. The whole message is redacted afterwards.
+  Without the cause, a NAS that was too slow to answer looked exactly like one
+  that could not be reached.
 - `anyhow` is for the top of `main` only; library code returns
   `error::Result<T>`.
 - DSM reports failures as a bare integer, so `dsm_message(code, api) -> String`
@@ -352,6 +359,23 @@ needs must be `info!` or higher. `--log-file` changes only *where* the file goes
   task is ordinary, not an error.
 - `list_tasks` always requests `limit = -1`. The poller reconciles the whole list
   each tick; paging would make the cursor/selection reconciliation lie.
+- ⚠️ **The poll never asks for the `file` block** (`LIST_ADDITIONAL` is
+  `detail,transfer`). On a real DSM 7 NAS (31 tasks, 281 files) `list` took
+  ~2 s without it and ~48 s with it, past the 30 s `REQUEST_TIMEOUT`, so every
+  tick failed and the table stayed empty. A single-task `getinfo` with `file`
+  still cost 7-12 s, so the pause-confirmation `task_info` leaves it out too.
+  File lists come from `download_station::task_files` instead, fetched in the
+  background (see the poller). Do not put `file` back on either call.
+  `--dump-tasks-json` alone still asks for it (`DUMP_ADDITIONAL`), because a
+  fixture capture needs that shape.
+- **`Task::files_loaded` separates "no files" from "not asked yet".** The
+  parser sets it; `list_tasks` and `task_info` clear it, since they never ask.
+  `App` keeps every list that has arrived (`App::task_files`, pruned to live
+  ids) and merges it into each refreshed list. **`resolve_name` refuses an
+  unloaded task before any other rule runs.** An empty list read as data would
+  resolve an HTTP task by title with no shape check, and a finished torrent
+  through the title exception. The row shows as SKIPPED until its list
+  arrives, and `--no-delete-files` still removes it.
 
 ### The task-list fixture
 
@@ -967,6 +991,24 @@ at.
 - **Everything that touches the network runs off the loop** and reports through
   the single `mpsc` channel of `event::AppEvent`. There is no `Tick` variant:
   the poller drives data, and data drives redraws.
+- **File lists are fetched beside the poll.** The poller owns a `JoinSet` with
+  at most one `task_files` fetch in flight, for `event::FILES_BATCH` (4) tasks.
+  Batches run back to back, and each is delivered as `AppEvent::TaskFiles`. A
+  31-task fetch took ~39 s on a real NAS, so keep batches small (a `const`
+  assertion caps the size at 8). ⚠️ **`task_files` parses its own minimal
+  `FilesList` (`id` + `file`), not `TaskList`.** A multi-id `getinfo` on DSM 7
+  sends the first task's `status` as a string and every later one as a number
+  (`8`), and the `Task` parser rejected every batch on it. `task_info` reads
+  status, so it stays single-id. `FileListSchedule` is pure (`now` is passed in).
+  A non-empty list is final. An empty one (a magnet link before its metadata)
+  or a failed fetch is retried after `FILES_RETRY` (60 s). A `finished`
+  torrent always answers empty, so it costs one small request a minute, and the clock starts
+  on every attempt. A failed fetch is silent like the storage read: it sends
+  no `AppEvent::Error`. The `JoinSet` belongs to the poller task, so
+  `main`'s `poller.abort()` stops the fetches too. Nothing else is left
+  sending into the channel during `shutdown`. `TaskFiles` is applied even in
+  `Mode::Confirm`, because the dialog's plan is an owned snapshot it cannot
+  change.
 - **The poller is non-fatal.** A failed tick becomes `AppEvent::Error` and the
   interval keeps running; the next successful tick clears the banner. Never
   `return` out of the poller on a poll failure — a NAS that vanishes for a
