@@ -9,6 +9,22 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 Nothing yet.
 
+## [0.2.1] - 2026-12-24
+
+### Changed
+
+- **A delete is refused when another task has its files at the same location**, or
+  inside it. The delete is recursive, so it would have taken that task's data too. The
+  reason names the other task, and this holds even if both are selected.
+  `--no-delete-files` still removes either one.
+
+### Fixed
+
+- **A torrent that finished downloading and then went into an error can be deleted.**
+  DSM drops its file list, as it does for `finished` torrents, and the delete was
+  skipped with "this bt task reports no files". Seen with DSM's `torrent_duplicate`
+  error. A torrent that failed part-way is still skipped.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added
@@ -241,7 +257,8 @@ version to have changed anything from.
   and free no space.** That is a DSM setting this program does not control.
 - **`--logout` is not suppressed by `--dry-run`** — ending a session destroys no data.
 
-[Unreleased]: https://github.com/Chekushkin/syno-clean/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Chekushkin/syno-clean/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/Chekushkin/syno-clean/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Chekushkin/syno-clean/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/Chekushkin/syno-clean/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Chekushkin/syno-clean/releases/tag/v0.1.0
