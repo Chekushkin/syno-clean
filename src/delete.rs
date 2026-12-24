@@ -34,6 +34,7 @@
 //! | anything else non-empty | [`ExpectedKind::Dir`] | a multi-file torrent, which Download Station gave a container |
 //! | empty, on HTTP/FTP/NZB/eMule | [`ExpectedKind::AnyFromTitle`] | nothing said which; accept either |
 //! | empty, on a **`finished`** torrent | [`ExpectedKind::AnyFromTitle`] | DSM unloads a torrent once it stops seeding and lists it with no `file` block at all — seen on every `finished` BT task of a real DSM 7 library. The title is still `info.name`. |
+//! | empty, on an **`error`** torrent whose counters say it is **fully downloaded** | [`ExpectedKind::AnyFromTitle`] | the same unloading, reached through an error: a real DSM 7 NAS listed a completed torrent as `error` / `torrent_duplicate` with `file: null`. One that errored part-way is still refused. |
 //! | empty, on any other **BitTorrent** task | **REFUSE** | a loaded torrent always has a list, so its absence means this client does not understand the record — and nothing corroborates the shape. `--no-delete-files` still removes the task. See [`crate::model::TaskType::file_list_is_mandatory`]. |
 //!
 //! ⚠️ **This used to derive the name from the file list's common top-level
@@ -78,6 +79,13 @@
 //!   becomes `/Some.Torrent`, which is again a share root rather than a task
 //!   directory. A component that is *entirely* whitespace has no legitimate
 //!   use; incidental leading/trailing spaces inside a real name are left alone.
+//!
+//! ## Paths shared between tasks
+//!
+//! A path can be perfectly resolved and still not be this task's alone: two
+//! tasks with the same destination and title name one payload, and the delete
+//! is recursive. [`DeletePlan::snapshot`] therefore sees the **whole** task
+//! list, and refuses an item whose path another task's payload is at or under.
 //!
 //! The *semantic* guard (a `SYNO.FileStation.List` `getinfo` existence check
 //! before the delete) belongs to the executor in [`crate::event::spawn_delete`]
@@ -363,8 +371,9 @@ impl ExpectedKind {
 fn expected_kind_of(files: &[TaskFile]) -> ExpectedKind {
     match files {
         // No list to consult. Only reachable for the task types that
-        // legitimately have none (HTTP/FTP/NZB/eMule) — a torrent without one is
-        // refused in `resolve_name` — and for those nothing says whether the
+        // legitimately have none (HTTP/FTP/NZB/eMule) and for a torrent DSM
+        // unloaded after it completed — any other torrent without one is
+        // refused in `kind_from_file_list` — and for those nothing says whether the
         // payload is a file or a directory, so accept either.
         [] => ExpectedKind::AnyFromTitle,
         // Exactly one entry, no separator: a single-file torrent, whose title
@@ -400,13 +409,28 @@ pub struct ResolvedTarget {
 /// caller — and it answers with an error far more readily than with a path. See
 /// the module docs for the resolution order; the short version is that the name
 /// is the task's title, the file list says what shape to expect there, and a
-/// torrent that reports no file list at all is refused unless it is `finished`.
+/// torrent that reports no file list at all is refused unless DSM unloaded it
+/// after it completed ([`unloaded_after_completing`]).
 ///
 /// The returned path has already been through [`validate_path`]. It is
 /// re-validated immediately before the File Station call anyway — the check is
 /// free and the value crosses a task boundary in between.
 pub fn resolve_delete_target(task: &Task) -> Result<ResolvedTarget> {
-    let (name, expected_kind) = resolve_name(task)?;
+    let expected_kind = resolve_kind(task)?;
+    Ok(ResolvedTarget {
+        path: payload_path(task)?,
+        expected_kind,
+    })
+}
+
+/// `/{destination}/{title}`, through every syntactic guard: where this task's
+/// payload is, whatever its file list says or fails to say.
+///
+/// Separate from [`resolve_delete_target`] because a task that may not be
+/// deleted still *occupies* its path, and [`path_claimed_by_another`] has to
+/// count it.
+fn payload_path(task: &Task) -> Result<String> {
+    validate_name(&task.title)?;
 
     let destination = normalize_destination(&task.destination);
     if destination.is_empty() {
@@ -418,17 +442,36 @@ pub fn resolve_delete_target(task: &Task) -> Result<ResolvedTarget> {
         ));
     }
 
-    let path = format!("/{destination}/{name}");
+    let path = format!("/{destination}/{}", task.title);
     validate_path(&path)?;
-    Ok(ResolvedTarget {
-        path,
-        expected_kind,
+    Ok(path)
+}
+
+/// Another task whose payload a recursive delete of `path` would take with it.
+///
+/// That is a task at the *same* path, or one whose payload sits *inside* it
+/// (downloaded into this task's own directory). Compared component-wise and
+/// exactly — the NAS filesystem is case-sensitive, and `/video/Show` does not
+/// contain `/video/Show.S02`.
+///
+/// Every other task counts, whatever its status and whether or not it is being
+/// deleted in the same batch: a task is only paused when its own turn comes, so
+/// an earlier item would otherwise delete the files from under one still
+/// running, or from under one the dialog shows as skipped.
+fn path_claimed_by_another<'a>(id: &str, path: &str, all: &'a [Task]) -> Option<&'a Task> {
+    all.iter().filter(|other| other.id != id).find(|other| {
+        payload_path(other).is_ok_and(|theirs| {
+            theirs
+                .strip_prefix(path)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
     })
 }
 
-/// The on-disk name of a task's payload, and the shape to expect there.
+/// The shape to expect at a task's path, whose last component is its on-disk
+/// name.
 ///
-/// **It is always the title.** Download Station names what it writes after the
+/// **That name is always the title.** Download Station names what it writes after the
 /// task: for a multi-file torrent that is a container directory, and for a
 /// single-file torrent the title *is* the filename. The BitTorrent spec agrees —
 /// `info.name` is the directory for a multi-file torrent and the file name for a
@@ -447,7 +490,7 @@ pub fn resolve_delete_target(task: &Task) -> Result<ResolvedTarget> {
 /// failed safely — but any unrelated `/video/BDMV` is what would have been
 /// recursively deleted instead. The old rule agreed with this one on 38 of 40
 /// only because a single-file torrent's title *is* its filename.
-fn resolve_name(task: &Task) -> Result<(String, ExpectedKind)> {
+fn resolve_kind(task: &Task) -> Result<ExpectedKind> {
     validate_name(&task.title)?;
 
     // The poll does not carry file lists; they arrive per task in the
@@ -455,12 +498,16 @@ fn resolve_name(task: &Task) -> Result<(String, ExpectedKind)> {
     // does not depend on the list, so the path is already known; only the shape
     // is not. Say exactly that — never read the empty list as data — and the
     // executor fetches the list itself before it touches anything.
-    let expected_kind = if task.files_loaded {
-        kind_from_file_list(&task.title, &task.task_type, &task.status, &task.files)?
+    if task.files_loaded {
+        kind_from_file_list(
+            &task.title,
+            &task.task_type,
+            &PayloadState::of_task(task),
+            &task.files,
+        )
     } else {
-        ExpectedKind::NotFetched
-    };
-    Ok((task.title.clone(), expected_kind))
+        Ok(ExpectedKind::NotFetched)
+    }
 }
 
 /// The shape a **fetched** file list says to expect, or a refusal.
@@ -471,7 +518,7 @@ fn resolve_name(task: &Task) -> Result<(String, ExpectedKind)> {
 fn kind_from_file_list(
     title: &str,
     task_type: &TaskType,
-    status: &TaskStatus,
+    state: &PayloadState,
     files: &[TaskFile],
 ) -> Result<ExpectedKind> {
     // A loaded torrent always has a file list, so one arriving without it is an
@@ -480,10 +527,10 @@ fn kind_from_file_list(
     // refuse rather than aim a recursive delete using a task record this client
     // evidently does not understand. `--no-delete-files` still removes the task.
     //
-    // A `finished` torrent is the exception: DSM unloads it once seeding stops
-    // and lists it with no `file` block, so it resolves like an HTTP download —
-    // by title, with the existence check accepting either kind.
-    if files.is_empty() && task_type.file_list_is_mandatory() && *status != TaskStatus::Finished {
+    // A torrent DSM has *unloaded* is the exception — see
+    // [`unloaded_after_completing`]. It resolves like an HTTP download: by
+    // title, with the existence check accepting either kind.
+    if files.is_empty() && task_type.file_list_is_mandatory() && !unloaded_after_completing(state) {
         return Err(Error::unsafe_path(
             title,
             format!(
@@ -495,6 +542,24 @@ fn kind_from_file_list(
         ));
     }
     Ok(expected_kind_of(files))
+}
+
+/// Whether a torrent in this state is one DSM has unloaded with its payload
+/// already written — the only state in which a missing file list is ordinary.
+///
+/// * `finished`: DSM unloads a torrent once seeding stops.
+/// * `error` **and fully downloaded**: a torrent that completed and was then
+///   refused on reload. Seen on a real DSM 7 NAS as `torrent_duplicate`.
+///
+/// The counters are what make the second one safe to accept. An error that hit
+/// part-way through — or before DSM had the metadata at all — says nothing about
+/// what is at the path, so it stays refused.
+fn unloaded_after_completing(state: &PayloadState) -> bool {
+    match state.status {
+        TaskStatus::Finished => true,
+        TaskStatus::Error => state.fully_downloaded(),
+        _ => false,
+    }
 }
 
 /// Guard the single path component a task's data lives under, before it is
@@ -639,8 +704,26 @@ pub struct DeleteItem {
 impl DeleteItem {
     /// Resolve one task into a snapshot item. A refusal is recorded on the
     /// item rather than returned, so one bad torrent never aborts the batch.
-    fn for_task(task: &Task) -> Self {
-        let (target, named, expected_kind) = match resolve_delete_target(task) {
+    ///
+    /// `all` is every task on the NAS, not just the ones being deleted: a path
+    /// is only this task's to delete if no other one is using it.
+    fn for_task(task: &Task, all: &[Task]) -> Self {
+        let resolved =
+            resolve_delete_target(task).and_then(|resolved| {
+                match path_claimed_by_another(&task.id, &resolved.path, all) {
+                    None => Ok(resolved),
+                    Some(other) => Err(Error::unsafe_path(
+                        &resolved.path,
+                        format!(
+                            "another task, \"{}\", has its files at the same location, so deleting \
+                         them would take that task's data too (use --no-delete-files to remove \
+                         either task without touching the volume)",
+                            other.title
+                        ),
+                    )),
+                }
+            });
+        let (target, named, expected_kind) = match resolved {
             Ok(resolved) => (Target::Path(resolved.path), true, resolved.expected_kind),
             // A refused item carries the expectation that accepts *nothing*.
             // It has no path, so no lookup can reach it — but the permissive
@@ -689,7 +772,7 @@ impl DeleteItem {
     /// the dialog and never moves.
     pub fn file_list_arrived(&mut self, files: &[TaskFile]) -> Result<()> {
         self.expected_kind =
-            kind_from_file_list(&self.title, &self.task_type, &self.status, files)?;
+            kind_from_file_list(&self.title, &self.task_type, &self.payload_state(), files)?;
         Ok(())
     }
 
@@ -725,10 +808,16 @@ impl DeletePlan {
     /// Freeze a set of tasks into a plan, resolving each one's path now.
     ///
     /// Takes an iterator of borrowed tasks (`app.selected_tasks()`, or a single
-    /// cursor row) and keeps nothing borrowed afterwards.
-    pub fn snapshot<'a>(tasks: impl IntoIterator<Item = &'a Task>) -> Self {
+    /// cursor row) and keeps nothing borrowed afterwards. `all` is the whole
+    /// task list, filtered-out rows included — it is what
+    /// [`path_claimed_by_another`] is asked of, and it is a required parameter so
+    /// that no caller can skip the guard by forgetting it.
+    pub fn snapshot<'a>(tasks: impl IntoIterator<Item = &'a Task>, all: &[Task]) -> Self {
         DeletePlan {
-            items: tasks.into_iter().map(DeleteItem::for_task).collect(),
+            items: tasks
+                .into_iter()
+                .map(|task| DeleteItem::for_task(task, all))
+                .collect(),
         }
     }
 
@@ -1716,7 +1805,7 @@ mod tests {
     #[test]
     fn a_plan_records_a_path_for_every_resolvable_task() {
         let tasks = [task("dbid_001"), task("dbid_003")];
-        let plan = DeletePlan::snapshot(tasks.iter());
+        let plan = DeletePlan::snapshot(tasks.iter(), &tasks);
         assert_eq!(plan.len(), 2);
         assert!(!plan.is_empty());
         assert_eq!(plan.refused().count(), 0);
@@ -1731,7 +1820,7 @@ mod tests {
     #[test]
     fn an_unresolvable_task_is_a_per_item_skip_not_an_aborted_batch() {
         let tasks = [task("dbid_001"), task("dbid_010"), task("dbid_003")];
-        let plan = DeletePlan::snapshot(tasks.iter());
+        let plan = DeletePlan::snapshot(tasks.iter(), &tasks);
 
         assert_eq!(plan.len(), 3);
         assert_eq!(plan.deletable().count(), 2);
@@ -1752,17 +1841,90 @@ mod tests {
         let refused = task("dbid_010");
         assert!(refused.size > 0, "the refused task must have a size");
 
-        let plan = DeletePlan::snapshot([&resolvable, &refused]);
+        let plan = DeletePlan::snapshot([&resolvable, &refused], &[]);
         assert_eq!(plan.total_size(), resolvable.size);
     }
 
     #[test]
     fn an_empty_plan_has_nothing_to_confirm() {
-        let plan = DeletePlan::snapshot(std::iter::empty::<&Task>());
+        let plan = DeletePlan::snapshot(std::iter::empty::<&Task>(), &[]);
         assert!(plan.is_empty());
         assert_eq!(plan.len(), 0);
         assert_eq!(plan.total_size(), 0);
         assert_eq!(plan, DeletePlan::default());
+    }
+
+    /// Two tasks, the first of which is the one being deleted.
+    fn pair(first: (&str, &str), second: (&str, &str)) -> [Task; 2] {
+        let at = |id: &str, (destination, title): (&str, &str)| Task {
+            id: id.to_string(),
+            title: title.to_string(),
+            destination: destination.to_string(),
+            ..bare()
+        };
+        [at("a", first), at("b", second)]
+    }
+
+    #[test]
+    fn a_path_another_task_is_using_is_refused() {
+        for (mine, theirs) in [
+            (("video", "Film.mkv"), ("video", "Film.mkv")),
+            // One share, two spellings of it.
+            (("video", "Film.mkv"), ("/volume1/video/", "Film.mkv")),
+            // Downloaded *into* this task's directory: a recursive delete
+            // takes it too.
+            (("video", "Show"), ("video/Show", "Extras")),
+        ] {
+            let tasks = pair(mine, theirs);
+            let plan = DeletePlan::snapshot([&tasks[0]], &tasks);
+            let item = &plan.items[0];
+            let reason = item.refusal().unwrap_or_else(|| panic!("{mine:?}"));
+            assert!(reason.contains(&tasks[1].title), "{reason}");
+            assert!(reason.contains("--no-delete-files"), "{reason}");
+            assert_eq!(plan.total_size(), 0);
+            assert!(plan_delete_ops(item, DeleteOptions::default()).is_empty());
+
+            let task_only = DeleteOptions {
+                delete_files: false,
+                ..DeleteOptions::default()
+            };
+            assert_eq!(plan_delete_ops(item, task_only), [Op::DeleteTask]);
+        }
+    }
+
+    #[test]
+    fn a_path_that_only_looks_shared_is_not_refused() {
+        for (mine, theirs) in [
+            (("video", "Show"), ("video", "Show.S02")),
+            (("video", "Film.mkv"), ("movies", "Film.mkv")),
+            // The NAS filesystem is case-sensitive.
+            (("video", "Film.mkv"), ("video", "film.mkv")),
+            // The container is not at risk from deleting something inside it.
+            (("video/Show", "Extras"), ("video", "Show")),
+        ] {
+            let tasks = pair(mine, theirs);
+            let plan = DeletePlan::snapshot([&tasks[0]], &tasks);
+            assert_eq!(plan.items[0].refusal(), None, "{mine:?} vs {theirs:?}");
+        }
+    }
+
+    #[test]
+    fn a_shared_path_is_refused_even_when_both_tasks_are_selected() {
+        // The second is not paused until its own turn, so deleting the first
+        // one's files would pull them from under a task still running.
+        let tasks = pair(("video", "Film.mkv"), ("video", "Film.mkv"));
+        let plan = DeletePlan::snapshot(tasks.iter(), &tasks);
+        assert_eq!(plan.refused().count(), 2);
+    }
+
+    #[test]
+    fn a_task_that_is_itself_refused_still_occupies_its_path() {
+        let mut tasks = pair(("video", "Film.mkv"), ("video", "Film.mkv"));
+        tasks[1].task_type = TaskType::BitTorrent;
+        tasks[1].status = TaskStatus::Downloading;
+        assert!(resolve_delete_target(&tasks[1]).is_err());
+        let plan = DeletePlan::snapshot([&tasks[0]], &tasks);
+        assert!(plan.items[0].is_refused());
     }
 
     #[test]
@@ -1771,7 +1933,7 @@ mod tests {
         // hand `App` an entirely new task list while the dialog is open, and
         // what the user confirms must be what they read.
         let mut tasks = vec![task("dbid_001")];
-        let plan = DeletePlan::snapshot(tasks.iter());
+        let plan = DeletePlan::snapshot(tasks.iter(), &tasks);
         let before = plan.clone();
 
         tasks[0].destination = "totally/elsewhere".to_string();
@@ -1792,7 +1954,7 @@ mod tests {
     #[test]
     fn a_plan_over_the_whole_fixture_resolves_what_it_can_and_refuses_the_rest() {
         let tasks = fixture_tasks();
-        let plan = DeletePlan::snapshot(tasks.iter());
+        let plan = DeletePlan::snapshot(tasks.iter(), &tasks);
         assert_eq!(plan.len(), tasks.len());
 
         let refused: Vec<&str> = plan.refused().map(|item| item.id.as_str()).collect();
@@ -1813,7 +1975,7 @@ mod tests {
 
     /// A resolvable item in a given status.
     fn item_with(status: TaskStatus) -> DeleteItem {
-        DeleteItem::for_task(&Task { status, ..bare() })
+        DeleteItem::for_task(&Task { status, ..bare() }, &[])
     }
 
     /// The statuses the plan's table sends through a pause first.
@@ -1990,12 +2152,15 @@ mod tests {
 
     #[test]
     fn a_snapshot_item_reports_the_state_it_was_taken_with() {
-        let item = DeleteItem::for_task(&Task {
-            status: TaskStatus::Paused,
-            size: 2048,
-            downloaded: 2048,
-            ..bare()
-        });
+        let item = DeleteItem::for_task(
+            &Task {
+                status: TaskStatus::Paused,
+                size: 2048,
+                downloaded: 2048,
+                ..bare()
+            },
+            &[],
+        );
         assert_eq!(
             item.payload_state(),
             PayloadState {
@@ -2033,7 +2198,7 @@ mod tests {
         // Not even the DSM task: the row was shown to the user as SKIPPED, and
         // deleting the task would orphan precisely the data whose location is
         // in doubt.
-        let refused = DeleteItem::for_task(&task("dbid_010"));
+        let refused = DeleteItem::for_task(&task("dbid_010"), &[]);
         assert!(refused.is_refused());
         assert_eq!(plan_delete_ops(&refused, DeleteOptions::default()), vec![]);
         assert_eq!(plan_delete_ops(&refused, DeleteOptions::dry_run()), vec![]);
@@ -2052,7 +2217,7 @@ mod tests {
             dry_run: false,
         };
         for id in ["dbid_010", "dbid_011"] {
-            let refused = DeleteItem::for_task(&task(id));
+            let refused = DeleteItem::for_task(&task(id), &[]);
             assert!(refused.is_refused(), "{id} is meant to be refused");
             assert_eq!(
                 plan_delete_ops(&refused, options),
@@ -2094,7 +2259,7 @@ mod tests {
 
     #[test]
     fn the_file_phase_carries_the_path_the_snapshot_resolved() {
-        let item = DeleteItem::for_task(&task("dbid_001"));
+        let item = DeleteItem::for_task(&task("dbid_001"), &[]);
         let ops = plan_delete_ops(&item, DeleteOptions::default());
         assert!(ops.contains(&Op::DeleteFiles(
             "/downloads/Ubuntu.24.04.3.LTS.Desktop.amd64".to_string()
@@ -2224,7 +2389,7 @@ mod tests {
     fn a_resolved_item_is_marked_as_named() {
         let resolved = resolve_delete_target(&task("dbid_001")).expect("resolvable");
         assert_eq!(resolved.path, "/downloads/Ubuntu.24.04.3.LTS.Desktop.amd64");
-        assert!(DeleteItem::for_task(&task("dbid_001")).named);
+        assert!(DeleteItem::for_task(&task("dbid_001"), &[]).named);
     }
 
     #[test]
@@ -2232,7 +2397,7 @@ mod tests {
         // The one input that authorizes nothing whatever the counters say:
         // `event::decide_file_phase` refuses an absent path outright when
         // nothing named it.
-        assert!(!DeleteItem::for_task(&task("dbid_010")).named);
+        assert!(!DeleteItem::for_task(&task("dbid_010"), &[]).named);
     }
 
     // -----------------------------------------------------------------------
@@ -2258,7 +2423,7 @@ mod tests {
             "a refusal must name the way forward: {reason}"
         );
 
-        let item = DeleteItem::for_task(&bt);
+        let item = DeleteItem::for_task(&bt, &[]);
         assert!(item.is_refused());
         assert!(!item.named);
         // …and the escape hatch really is one: with no file delete there is no
@@ -2333,6 +2498,47 @@ mod tests {
     }
 
     #[test]
+    fn an_errored_bt_task_with_no_file_list_resolves_only_if_it_had_completed() {
+        // A real DSM 7 answer: a torrent that downloaded in full, then
+        // came back as `error` / `torrent_duplicate` with `file: null`.
+        let completed = Task {
+            task_type: TaskType::BitTorrent,
+            status: TaskStatus::Error,
+            files: Vec::new(),
+            size: 60_000_000_000,
+            downloaded: 60_000_000_000,
+            ..bare()
+        };
+        let target = resolve_delete_target(&completed).unwrap();
+        assert_eq!(target.path, "/downloads/Some.Release");
+        assert_eq!(target.expected_kind, ExpectedKind::AnyFromTitle);
+        // …and if nothing is at that path, the task must be kept, not dropped.
+        assert!(payload_should_exist(&PayloadState::of_task(&completed)));
+
+        // Errored part-way, before a byte, or before DSM even knew the size:
+        // the list is missing and nothing says what was written.
+        for (downloaded, size) in [(completed.size - 1, completed.size), (0, 1024), (0, 0)] {
+            let task = Task {
+                downloaded,
+                size,
+                ..completed.clone()
+            };
+            let reason = refusal(resolve_delete_path(&task));
+            assert!(reason.contains("no files"), "{downloaded}/{size}: {reason}");
+        }
+
+        // The counters excuse an *errored* torrent only. A loaded one at 100%
+        // still has a list to give.
+        for status in [TaskStatus::Seeding, TaskStatus::Paused] {
+            let task = Task {
+                status: status.clone(),
+                ..completed.clone()
+            };
+            assert!(resolve_delete_target(&task).is_err(), "{status:?}");
+        }
+    }
+
+    #[test]
     fn a_task_whose_file_list_has_not_arrived_fetches_it_before_anything_else() {
         // The path is known without the list; the shape is not. An empty list
         // read as data would accept whatever is at the path, so the item has to
@@ -2351,7 +2557,7 @@ mod tests {
                 files_loaded: false,
                 ..task
             };
-            let item = DeleteItem::for_task(&unloaded);
+            let item = DeleteItem::for_task(&unloaded, &[]);
             assert_eq!(item.expected_kind, ExpectedKind::NotFetched);
             assert!(!item.expected_kind.accepts(true) && !item.expected_kind.accepts(false));
             let path = item.path().expect("resolved").to_string();
@@ -2377,7 +2583,7 @@ mod tests {
                 files: Vec::new(),
                 ..bare()
             };
-            let mut item = DeleteItem::for_task(&task);
+            let mut item = DeleteItem::for_task(&task, &[]);
             let path = item.path().map(str::to_string);
             let result = item.file_list_arrived(&files).map(|()| item.expected_kind);
             assert_eq!(item.path().map(str::to_string), path, "the path is fixed");
@@ -2402,6 +2608,11 @@ mod tests {
         );
         assert_eq!(late(downloading, Vec::new()), None, "a torrent has files");
         assert_eq!(
+            late(TaskStatus::Error, Vec::new()),
+            Some(ExpectedKind::AnyFromTitle),
+            "`bare` is fully downloaded"
+        );
+        assert_eq!(
             late(TaskStatus::Finished, Vec::new()),
             Some(ExpectedKind::AnyFromTitle)
         );
@@ -2410,10 +2621,13 @@ mod tests {
     #[test]
     fn an_unloaded_file_list_is_not_fetched_for_a_task_only_delete() {
         // No path is used, so there is no shape to check.
-        let item = DeleteItem::for_task(&Task {
-            files_loaded: false,
-            ..bare()
-        });
+        let item = DeleteItem::for_task(
+            &Task {
+                files_loaded: false,
+                ..bare()
+            },
+            &[],
+        );
         let options = DeleteOptions {
             delete_files: false,
             ..DeleteOptions::default()
@@ -2446,7 +2660,7 @@ mod tests {
         let resolved = resolve_delete_target(&task("dbid_001")).expect("resolvable");
         assert_eq!(resolved.expected_kind, ExpectedKind::Dir);
         assert_eq!(
-            DeleteItem::for_task(&task("dbid_001")).expected_kind,
+            DeleteItem::for_task(&task("dbid_001"), &[]).expected_kind,
             ExpectedKind::Dir
         );
     }
@@ -2490,7 +2704,7 @@ mod tests {
         // A refused item never reaches a lookup, but it must not carry an
         // expectation that would authorize one either.
         assert_eq!(
-            DeleteItem::for_task(&task("dbid_010")).expected_kind,
+            DeleteItem::for_task(&task("dbid_010"), &[]).expected_kind,
             ExpectedKind::Indeterminate
         );
     }

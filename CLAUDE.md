@@ -434,7 +434,8 @@ It says what *shape* to expect:
 | one entry, no separator | `ExpectedKind::File` — single-file torrent |
 | anything else non-empty | `ExpectedKind::Dir` — Download Station made a container |
 | empty, on HTTP/FTP/NZB/eMule | `ExpectedKind::AnyFromTitle` — accept either |
-| empty, on **BitTorrent** | **REFUSE** — a torrent always has a list, so its absence means the record is not understood. `TaskType::file_list_is_mandatory` draws the line, and only `bt` is on the strict side: an unrecognized type is *not* assumed to be a torrent, since that would strand tasks over a string. `--no-delete-files` still removes it. |
+| empty, on a **`finished`** torrent, or an **`error`** one whose counters say it is fully downloaded | `ExpectedKind::AnyFromTitle` — DSM unloads a torrent that has completed and lists it with `file: null`. The error case was seen on a real NAS as `torrent_duplicate`. The counters are what allow it: a torrent that errored part-way stays refused (`delete::unloaded_after_completing`). |
+| empty, on any other **BitTorrent** task | **REFUSE** — a torrent always has a list, so its absence means the record is not understood. `TaskType::file_list_is_mandatory` draws the line, and only `bt` is on the strict side: an unrecognized type is *not* assumed to be a torrent, since that would strand tasks over a string. `--no-delete-files` still removes it. |
 
 ⚠️ **This used to take the file list's common top-level component as the name,
 and that was wrong in a way that could delete the wrong directory** — not merely
@@ -526,6 +527,22 @@ The on-disk name is guarded **separately, before it is joined**
 and holds no control characters. `validate_path` would catch most of it
 afterwards, but a `title` fallback of `Some/Release` passes every path guard
 while aiming one level deeper than the task's own directory.
+
+### Shared-path guard (`delete::path_claimed_by_another`)
+
+A correctly resolved path is still refused when **another task's payload is at it
+or inside it**: the delete is recursive and would take that data too.
+
+- `DeletePlan::snapshot` takes the **whole** task list as a required second
+  parameter, so no caller can skip the guard by forgetting it. A task a filter is
+  hiding counts.
+- **A refused task still occupies its path**, which is why `payload_path` is
+  separate from `resolve_delete_target`.
+- **Both tasks being selected does not lift it.** A task is paused only when its own
+  turn comes, so the first item would delete the files from under the second while
+  it runs, or from under one the dialog shows as `SKIPPED`.
+- The reverse is allowed: deleting something *inside* another task's directory
+  leaves that directory in place.
 
 ### Semantic guard
 

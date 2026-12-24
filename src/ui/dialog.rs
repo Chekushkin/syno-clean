@@ -1145,7 +1145,7 @@ mod tests {
     /// A plan over the named fixture tasks, in the order given.
     fn plan(ids: &[&str]) -> DeletePlan {
         let tasks: Vec<Task> = ids.iter().map(|id| task(id)).collect();
-        DeletePlan::snapshot(tasks.iter())
+        DeletePlan::snapshot(tasks.iter(), &tasks)
     }
 
     fn summary(ids: &[&str]) -> ConfirmSummary {
@@ -1392,7 +1392,7 @@ mod tests {
             &delete::PayloadState::of_task(&waiting)
         ));
         assert!(
-            DeletePlan::snapshot([&waiting].into_iter()).items[0].is_refused(),
+            DeletePlan::snapshot([&waiting], &[]).items[0].is_refused(),
             "the fixture row must be one the resolver refuses"
         );
 
@@ -1430,7 +1430,7 @@ mod tests {
             &delete::PayloadState::of_task(&finished_but_refused)
         ));
 
-        let plan = DeletePlan::snapshot(std::iter::once(&finished_but_refused));
+        let plan = DeletePlan::snapshot([&finished_but_refused], &[]);
         let summary = build_confirmation(&plan, options);
         assert!(
             body(&summary).contains("no file is touched"),

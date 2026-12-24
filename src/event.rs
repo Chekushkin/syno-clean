@@ -2104,7 +2104,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_dry_run_delete_issues_no_call_at_all_and_claims_no_successes() {
-        let plan = DeletePlan::snapshot(fixture_tasks().iter());
+        let plan = DeletePlan::snapshot(&fixture_tasks(), &fixture_tasks());
         let total = plan.len();
         assert!(total > 1);
 
@@ -2152,7 +2152,7 @@ mod tests {
             .filter(|task| task.id == "dbid_010")
             .collect();
         assert_eq!(refused.len(), 1);
-        let plan = DeletePlan::snapshot(refused.iter());
+        let plan = DeletePlan::snapshot(refused.iter(), &refused);
         assert!(plan.items[0].is_refused());
 
         let (tx, mut rx) = channel();
@@ -2189,7 +2189,7 @@ mod tests {
             .into_iter()
             .filter(|task| task.id == "dbid_010")
             .collect();
-        let plan = DeletePlan::snapshot(refused.iter());
+        let plan = DeletePlan::snapshot(refused.iter(), &refused);
         assert!(plan.items[0].is_refused());
 
         let (tx, mut rx) = channel();
@@ -2486,7 +2486,7 @@ mod tests {
             ],
             ..fixture_task("dbid_001")
         };
-        let item = &DeletePlan::snapshot([&task]).items[0];
+        let item = &DeletePlan::snapshot([&task], &[]).items[0];
         assert!(item.named);
         // A multi-entry list means a container whatever the entries say, so a
         // malformed list no longer makes the expectation indeterminate — it
@@ -2737,7 +2737,7 @@ mod tests {
             files: Vec::new(),
             ..fixture_task("dbid_007")
         };
-        let item = &DeletePlan::snapshot([&task]).items[0];
+        let item = &DeletePlan::snapshot([&task], &[]).items[0];
         assert!(item.named);
 
         assert_eq!(
@@ -2772,7 +2772,7 @@ mod tests {
         // the pause phase looked it had finished. Judged from the snapshot an
         // absent payload is ordinary partial data and the row goes; judged from
         // the live read it is a resolution that missed, and the row stays.
-        let item = &DeletePlan::snapshot([&fixture_task("dbid_001")]).items[0];
+        let item = &DeletePlan::snapshot([&fixture_task("dbid_001")], &[]).items[0];
         assert_eq!(item.status, TaskStatus::Downloading);
         assert!(!delete::payload_should_exist(&item.payload_state()));
 
@@ -2808,7 +2808,7 @@ mod tests {
         // pre-pause read threw those counters away, and an absent path was then
         // judged from a half-written task — benign, task deleted, payload
         // orphaned. The counters are refreshed from the confirming read.
-        let item = &DeletePlan::snapshot([&fixture_task("dbid_001")]).items[0];
+        let item = &DeletePlan::snapshot([&fixture_task("dbid_001")], &[]).items[0];
         let size = item.size;
 
         let mut live = PauseRead::seeded_from(item);
@@ -2863,7 +2863,7 @@ mod tests {
         // `Paused` — which would turn "this payload must be there" into "its
         // absence is ordinary". `Paused` does not imply a payload, so it cannot
         // replace the `Seeding` already held.
-        let item = &DeletePlan::snapshot([&fixture_task("dbid_001")]).items[0];
+        let item = &DeletePlan::snapshot([&fixture_task("dbid_001")], &[]).items[0];
         let mut live = PauseRead::seeded_from(item);
         live.observe(Some(&live_task("dbid_001", TaskStatus::Seeding, 0, 0)));
         live.observe(Some(&live_task("dbid_001", TaskStatus::Paused, 0, 0)));
@@ -2889,7 +2889,7 @@ mod tests {
             status: TaskStatus::Seeding,
             ..fixture_task("dbid_001")
         };
-        let item = &DeletePlan::snapshot([&seeding]).items[0];
+        let item = &DeletePlan::snapshot([&seeding], &[]).items[0];
         assert!(item.named);
         assert!(
             item.downloaded < item.size,
@@ -2940,7 +2940,7 @@ mod tests {
             downloaded: fixture_task("dbid_001").size,
             ..fixture_task("dbid_001")
         };
-        let item = &DeletePlan::snapshot([&complete]).items[0];
+        let item = &DeletePlan::snapshot([&complete], &[]).items[0];
         assert!(!delete::status_implies_payload(&item.status));
         assert!(delete::payload_should_exist(&item.payload_state()));
 
@@ -2966,7 +2966,7 @@ mod tests {
         // DSM reported it stopped. Holding the pre-pause status unconditionally
         // judged the absent path from `Downloading` — benign, task deleted,
         // payload orphaned.
-        let item = &DeletePlan::snapshot([&fixture_task("dbid_001")]).items[0];
+        let item = &DeletePlan::snapshot([&fixture_task("dbid_001")], &[]).items[0];
         let size = item.size;
         let selected = size / 2;
 
@@ -3029,7 +3029,7 @@ mod tests {
         // Counters only ever move toward "the payload is on the volume", so a
         // later read that reports less is DSM being strange — and the reading
         // that keeps the task is the one to take.
-        let item = &DeletePlan::snapshot([&fixture_task("dbid_001")]).items[0];
+        let item = &DeletePlan::snapshot([&fixture_task("dbid_001")], &[]).items[0];
         let mut live = PauseRead::seeded_from(item);
         live.observe(Some(&live_task(
             "dbid_001",
@@ -3053,7 +3053,7 @@ mod tests {
     fn a_read_with_no_entry_for_the_id_leaves_the_fold_untouched() {
         // The fail-safe case: `getinfo` answered with nothing about this id, so
         // there is nothing to fold in and the seeded snapshot stands whole.
-        let item = &DeletePlan::snapshot([&fixture_task("dbid_003")]).items[0];
+        let item = &DeletePlan::snapshot([&fixture_task("dbid_003")], &[]).items[0];
         let mut live = PauseRead::seeded_from(item);
         assert!(
             live.observe(None),
@@ -3071,7 +3071,7 @@ mod tests {
         // A pause that failed before its first read, or a dry run: there is
         // nothing fresher to judge from, and the snapshot is still better than
         // nothing.
-        let item = &DeletePlan::snapshot([&fixture_task("dbid_003")]).items[0];
+        let item = &DeletePlan::snapshot([&fixture_task("dbid_003")], &[]).items[0];
         assert_eq!(
             payload_for_file_phase(None, item),
             item.payload_state(),

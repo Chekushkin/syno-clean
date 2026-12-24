@@ -7,7 +7,7 @@ A terminal tool to view and clean up **Synology Download Station** tasks. It del
 In DSM's web UI, deleting a task leaves the files on your drive. You have to go to File Station to delete them manually. `syno-clean` shows all tasks in a table. You can sort, filter, and select many tasks at once. It removes both the files and the task in one step. It does not install anything on your NAS. It just talks to the DSM API using HTTP.
 
 ```text
- syno-clean 0.2.0 · demo@nas.local:5001                                                                 14 / 14 tasks
+ syno-clean 0.2.1 · demo@nas.local:5001                                                                 14 / 14 tasks
   Name▲        Status            Size  Progress      ↓ Speed      ↑ Speed  Ratio Seeds/Peers      ETA Destination
 ✓ Absolute.De… finished     256.0 MiB    100.0%            —            —   1.00           —        ∞ /volume1/downlo…
 ✓ archlinux-2… finished       1.1 GiB    100.0%            —            —   0.50           —        ∞ downloads
@@ -92,7 +92,8 @@ Press `?` to see the full list of keys. Short version: `↑`/`↓` or `j`/`k` to
 The tool must find the right folder to delete. To avoid deleting the wrong data, it follows these rules:
 
 - It finds the path by looking at the destination and the task's file list.
-- It refuses the path if it looks unsafe (like `..` or control characters) or if the task has no destination or file list. The exception is a `finished` torrent: DSM drops its file list once it stops seeding, so its path comes from its title alone.
+- It refuses the path if it looks unsafe (like `..` or control characters) or if the task has no destination or file list. The exception is a torrent that DSM has unloaded after a full download, either `finished` or in `error`. DSM drops its file list, so its path comes from its title alone.
+- It refuses the path if another task has its files there or inside it, even if you selected both tasks.
 - Before deleting, it checks if the path exists on the volume. If the path is the wrong type, has a permission error, or is missing, the program skips it and keeps the task.
 - It pauses active tasks first and waits for the NAS to confirm the pause.
 - **If any step fails, the rest of the steps are skipped.** If files cannot be deleted, the task is not deleted either.

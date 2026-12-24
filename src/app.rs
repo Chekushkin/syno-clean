@@ -1051,7 +1051,7 @@ impl App {
             return;
         }
 
-        let plan = DeletePlan::snapshot(self.target_tasks());
+        let plan = DeletePlan::snapshot(self.target_tasks(), &self.tasks);
         if plan.is_empty() {
             self.set_status("nothing to delete");
             return;
@@ -3402,6 +3402,27 @@ mod tests {
             !plan_ids(plan).contains(&"id_001"),
             "the cursor row must not be added to a selection"
         );
+    }
+
+    #[test]
+    fn d_sees_a_task_sharing_the_path_even_when_a_filter_hides_it() {
+        // The guard is about the volume, not the screen: the other task keeps
+        // its files whether or not it is on show or selected.
+        let mine = crate::testutil::bare_task();
+        let theirs = Task {
+            id: "other".to_string(),
+            status: TaskStatus::Seeding,
+            ..mine.clone()
+        };
+        let mut app = App::new(vec![mine, theirs]);
+        app.view.filter = StatusFilter::Finished;
+        assert_eq!(app.visible().len(), 1);
+
+        app.handle_key(press(KeyCode::Char('d')));
+
+        let plan = app.pending_delete().expect("a dialog is open");
+        assert_eq!(plan_ids(plan), ["synthetic"]);
+        assert!(plan.items[0].is_refused());
     }
 
     #[test]
