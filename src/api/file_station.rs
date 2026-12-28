@@ -84,12 +84,10 @@ pub const FS_DELETE_API: &str = "SYNO.FileStation.Delete";
 /// it inherits v1's inability to parse it.
 ///
 /// [`classify_delete_status`] reads `finished` and `path_err_num` from the
-/// `status` payload. `status` itself answers identically on v1 and v2 (both
-/// return `{"error":{"code":599}}` for an unknown taskid), but the field names
-/// in a *real* in-progress payload are still unverified — the probe that
-/// established the version pin was necessarily non-destructive. This is why
-/// `confirm_deleted` re-checks the path with `getinfo` afterwards rather than
-/// trusting `path_err_num` alone.
+/// `status` payload. Captured from DSM 7 on 2026-12-28: `finished` is real, and
+/// `path_err_num` was in no response, not even for a path that did not exist.
+/// A clean-looking finish therefore proves nothing about the path, which is why
+/// `confirm_deleted` re-checks it with `getinfo` afterwards.
 pub const FS_DELETE_SUPPORTED: VersionRange = (2, 2);
 
 /// File Station's "no such file or directory".
@@ -277,17 +275,25 @@ pub struct DeleteStarted {
 }
 
 /// The `data` object of `method=status`.
+///
+/// `processed_num` and `total` go through `model::de_u32` because DSM 7 sends `"total": -1`
+/// when the path was already gone: a plain `u32` failed the whole payload, and
+/// with it a delete that had nothing left to do.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct DeleteStatus {
     #[serde(default)]
     pub finished: bool,
     /// How many paths the task could not remove. Non-zero means the delete
-    /// completed *and* did not do what was asked.
+    /// completed *and* did not do what was asked. **Never seen on a real NAS**:
+    /// DSM 7 leaves it out of a clean finish, and of a finish that removed
+    /// nothing because the path did not exist.
+    /// Stays a strict `u32`: a value this client cannot read must fail the
+    /// delete, not become "no errors".
     #[serde(default)]
     pub path_err_num: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::model::de_u32")]
     pub processed_num: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::model::de_u32")]
     pub total: u32,
     #[serde(default)]
     pub processing_path: Option<String>,
@@ -790,6 +796,25 @@ mod tests {
         )
         .expect("a status payload");
         assert_eq!(classify_delete_status(&status), DeleteProgress::Failed(2));
+    }
+
+    /// The three `status` payloads a real DSM 7 sent on 2026-12-28, verbatim:
+    /// in flight, finished, and finished for a path that did not exist.
+    #[test]
+    fn the_captured_status_payloads_parse() {
+        let running = r#"{"data": {"finished": false, "found_dir_num": 1, "found_file_num": 0, "found_file_size": 0, "has_dir": true, "path": "", "processed_num": 0, "processing_path": "", "progress": -1, "total": 0}, "success": true}"#;
+        let finished = r#"{"data": {"finished": true, "found_dir_num": 1, "found_file_num": 0, "found_file_size": 0, "has_dir": true, "path": "", "processed_num": 0, "processing_path": "", "progress": 1, "total": 0}, "success": true}"#;
+        let absent = r#"{"data": {"finished": true, "path": "", "processed_num": 0, "processing_path": "", "progress": 1, "total": -1}, "success": true}"#;
+
+        for (body, expected) in [
+            (running, DeleteProgress::Running),
+            (finished, DeleteProgress::Finished),
+            (absent, DeleteProgress::Finished),
+        ] {
+            let status: DeleteStatus =
+                parse_envelope(body, FS_DELETE_API).expect("a captured payload parses");
+            assert_eq!(classify_delete_status(&status), expected, "{body}");
+        }
     }
 
     #[test]
