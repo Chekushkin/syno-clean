@@ -50,6 +50,9 @@ cargo test
 All four must be clean before any change is considered done. Warnings are
 errors, in CI and locally.
 
+CI runs on Linux only: waiting for a macOS runner was too slow. **Run all four
+on a Mac before merging**; nothing else checks macOS until a release build.
+
 ## Dependency rules
 
 - **Never add `crossterm` as a direct dependency.** It is consumed through
