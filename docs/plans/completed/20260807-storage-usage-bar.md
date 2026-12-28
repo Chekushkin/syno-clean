@@ -669,6 +669,30 @@ placement and duplication:
 
 *No checkboxes — these need a real NAS and are the agreed substitute for tests.*
 
+✅ **Done 2026-12-28** with v0.2.1 on a live DSM 7 NAS (one volume, four shares):
+
+- **Band and numbers**: on screen about 2 s after launch. Free and total equal
+  Storage Manager's own figures to the byte.
+- **Label**: `volume1`, one segment for the four shares. No external volume was
+  attached, so `volumeUSB1` is unchecked.
+- **Log**: about 6 minutes of session, no `WARN` and no re-login. The refusal
+  give-up line did not come up.
+- **Resize**: 170 down to 24 columns. The tail drops at 60, the line is cut with
+  an ellipsis at 24, and it never wraps or shifts the table.
+- **Paging**: with 10 body rows and 28 tasks, `PageUp` from the last row went
+  27 → 17 → 7 → 0.
+- **Delete**: a throwaway 3 GiB download took free space from 506.2 to 503.4 GiB;
+  3 s after confirming its delete the band read 506.2 again.
+- **`--fixture`**: no band, and the table starts right under the title.
+- **Stall**: `list_share` took 0.3-1.2 s over six calls, too short to
+  hold up the table noticeably.
+- **Non-admin account**: not run, no such account was available.
+
+`list_share` matched the code field for field. The `SYNO.FileStation.Delete`
+`status` payload did not quite: `path_err_num` is never sent on a clean finish,
+and a path that is already gone answers `"total": -1`, which failed to parse.
+That is fixed, with the captured payloads as a test.
+
 **Manual verification** (the whole test plan for this feature):
 
 - Run against the live NAS and confirm the band appears within one poll and the

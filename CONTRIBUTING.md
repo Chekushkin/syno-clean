@@ -23,8 +23,8 @@ cargo build
 
 ## The validation gate
 
-Every change must leave the repository in this state, and CI runs exactly these three
-commands on Linux and macOS:
+Every change must leave the repository in this state. CI runs exactly these three
+commands on Linux only, so run them on macOS yourself before merging:
 
 ```sh
 cargo fmt --all -- --check

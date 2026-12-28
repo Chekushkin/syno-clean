@@ -7,7 +7,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
-Nothing yet.
+### Fixed
+
+- **A delete no longer fails when the files disappear just before it starts.** DSM
+  answers that case with a total of `-1`, which could not be read, so the item was
+  reported as failed.
 
 ## [0.2.1] - 2026-12-24
 
