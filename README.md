@@ -6,27 +6,9 @@ A terminal tool to view and clean up **Synology Download Station** tasks. It del
 
 In DSM's web UI, deleting a task leaves the files on your drive. You have to go to File Station to delete them manually. `syno-clean` shows all tasks in a table. You can sort, filter, and select many tasks at once. It removes both the files and the task in one step. It does not install anything on your NAS. It just talks to the DSM API using HTTP.
 
-```text
- syno-clean 0.2.1 · demo@nas.local:5001                                                                 14 / 14 tasks
-  Name▲        Status            Size  Progress      ↓ Speed      ↑ Speed  Ratio Seeds/Peers      ETA Destination
-✓ Absolute.De… finished     256.0 MiB    100.0%            —            —   1.00           —        ∞ /volume1/downlo…
-✓ archlinux-2… finished       1.1 GiB    100.0%            —            —   0.50           —        ∞ downloads
-  Big.Buck.Bu… seeding        1.8 GiB    100.0%            —    1.2 MiB/s   2.14         5/9        ∞ video/movies
-  Broken.Rele… error        700.0 MiB      0.0%            —            —   0.00           —        ∞ downloads
-  empty-place… waiting            0 B      0.0%            —            —   0.00           —        ∞ downloads
-  Hosted.Arch… hosting      500.0 MiB      0.0%            —            —   0.00           —        ∞ —
-  LibreOffice… paused         3.0 GiB     30.0%            —            —   0.00           —        ∞ software
-  Mixed.Root.… seeding        3.0 MiB    100.0%            —     64 KiB/s   0.33         2/1        ∞ video/tv
-  Mystery.Tas… captcha_ne…    1.0 GiB      0.0%            —            —   0.00           —        ∞ —
-  Sintel.2010… finishing     12.0 GiB    100.0%    1.0 MiB/s    256 KiB/s   0.17         6/2       1s downloads/incom…
-  Some.Show.S… checking      20.0 GiB     50.0%            —            —   0.00           —        ∞ video/tv
-  syno-clean-… waiting        4.0 MiB      0.0%            —            —   0.00           —        ∞ downloads
-  Ubuntu.24.0… downloading    5.8 GiB     39.0%    8.5 MiB/s    512 KiB/s   0.05        12/4    7m 7s downloads
-  千と千尋の…  extracting     8.0 GiB    100.0%            —            —   0.05         3/0        ∞ video/movies
- 2 selected · 1.3 GiB · sort Name▲ · d delete · p/u pause/resume · r refresh · q quit · ? help
-```
+![The syno-clean task table: 14 tasks with status, size, progress, speeds, ratio, peers, ETA and destination. Two finished tasks are selected.](docs/images/task-table.png)
 
-> This is not a screenshot. The program draws this frame itself using a test file (`tests/fixtures/task_list.json`). Colors and the cursor highlight are not shown in plain text, but everything else is exactly what the terminal sees.
+> Recorded from the real program in a terminal, running on made-up sample data (`tests/fixtures/task_list.json`) instead of a NAS. That is why the bottom line says `offline`.
 
 ## Features
 

@@ -1219,8 +1219,12 @@ Real, deliberate, and none of them a regression:
 - **A live NAS has now exercised the read paths, discovery, login, list, pause,
   resume and delete**, and the interactive TUI has been driven in a pty. What
   remains unexercised is listed under Post-Completion in the plan.
-- ⚠️ **The README's terminal frame is a `TestBackend` rendering of the fixture,
-  not a screenshot.** A real capture is still owed before publishing.
+- **The README's image is a real terminal recording, over the fixture**
+  (`docs/images/task-table.png`): the release binary run with `--fixture` in a
+  132x17 pty, recorded with `asciinema` and drawn by `agg` (`--theme
+  github-dark --font-size 28`, last frame saved as PNG). Re-record it when the
+  table's look changes, and never from a live NAS: this repository is public.
+  `--fixture` has no storage, so the storage band is not in it.
 - ⚠️ **The storage band ships without tests, by explicit request**, and its
   `list_share` wire shape is **unverified against a real NAS** — everything
   downstream skips rather than guesses, so a wrong field name costs the band
