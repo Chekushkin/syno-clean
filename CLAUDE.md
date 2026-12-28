@@ -1225,8 +1225,12 @@ Real, deliberate, and none of them a regression:
   resume and delete**, and the interactive TUI has been driven in a pty. The
   storage band's Post-Completion checks passed on 2026-12-28; the one not run is
   a non-admin, download-only account.
-- ⚠️ **The README's terminal frame is a `TestBackend` rendering of the fixture,
-  not a screenshot.** A real capture is still owed before publishing.
+- **The README's image is a real terminal recording, over the fixture**
+  (`docs/images/task-table.png`): the release binary run with `--fixture` in a
+  132x17 pty, recorded with `asciinema` and drawn by `agg` (`--theme
+  github-dark --font-size 28`, last frame saved as PNG). Re-record it when the
+  table's look changes, and never from a live NAS: this repository is public.
+  `--fixture` has no storage, so the storage band is not in it.
 - ⚠️ **The storage band ships without tests, by explicit request**. Its
   `list_share` wire shape is confirmed against a real DSM 7 (2026-12-28): the
   fields are as `file_station.rs` reads them and the byte counts equal Storage
