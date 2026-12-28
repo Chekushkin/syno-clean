@@ -44,11 +44,10 @@
 //!   [`decide_file_phase`];
 //! * after the recursive delete reports success the path is looked up **once
 //!   more**, and a path that is *still there* fails the item — the `status`
-//!   payload's error count is the only other signal, and no real NAS response
-//!   has been captured to confirm this client is reading it under the right
-//!   name. A re-check that **errors, or does not answer at all**, fails the item
-//!   too; only an answer this client cannot attribute to the path is read as
-//!   confirmation — see [`decide_confirm_phase`] for why that one answer means
+//!   payload's error count is the only other signal, and a real NAS leaves it
+//!   out even when the path did not exist. A re-check that **errors, or does
+//!   not answer at all**, fails the item too; only an answer this client cannot
+//!   attribute to the path is read as confirmation — see [`decide_confirm_phase`] for why that one answer means
 //!   opposite things before and after the delete;
 //! * the pause phase resolves against a **live** status read rather than the
 //!   snapshot's, because the snapshot's is as old as the confirmation dialog —
@@ -1388,13 +1387,12 @@ async fn run_op(
 /// Look the path up once more after the recursive delete claimed success.
 ///
 /// The only *other* evidence that the delete did anything is `path_err_num` in
-/// the `status` payload, and no response from a real NAS has been captured to
-/// confirm this client is reading that field under the name DSM actually uses.
-/// Because the field is `#[serde(default)]`, a rename would make a delete that
-/// removed nothing — a permission failure, say — look finished and clean, and
-/// the DSM task would then be removed on top of files that are still there.
-/// One extra `getinfo` makes that safety property hold regardless of the field
-/// name.
+/// the `status` payload, and that field was in none of the responses captured
+/// from a real DSM 7 — not even for a path that did not exist, which came back
+/// finished and clean. A delete that removed nothing for another reason (a
+/// permission failure, say) may look the same, and the DSM task would then be
+/// removed on top of files that are still there. One extra `getinfo` makes that
+/// safety property hold whatever the payload says.
 ///
 /// **A lookup that did not answer at all is a failure**, not a confirmation.
 /// There is no evidence in either direction, and of the two ways to be wrong,

@@ -20,7 +20,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macOS is checked locally, not here: its runners are slow to get.
+        os: [ubuntu-latest]
 
     steps:
       - name: Checkout

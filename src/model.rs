@@ -505,8 +505,8 @@ pub(crate) fn de_u64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, 
     Ok(de_i64_opt(deserializer)?.unwrap_or(0).max(0) as u64)
 }
 
-/// As [`de_u64`], saturating into `u32` for peer counts.
-fn de_u32<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+/// As [`de_u64`], saturating into `u32` for peer counts and progress counters.
+pub(crate) fn de_u32<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
     Ok(de_u64(deserializer)?.min(u32::MAX as u64) as u32)
 }
 

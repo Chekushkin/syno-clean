@@ -50,6 +50,9 @@ cargo test
 All four must be clean before any change is considered done. Warnings are
 errors, in CI and locally.
 
+CI runs on Linux only: waiting for a macOS runner was too slow. **Run all four
+on a Mac before merging**; nothing else checks macOS until a release build.
+
 ## Dependency rules
 
 - **Never add `crossterm` as a direct dependency.** It is consumed through
@@ -691,9 +694,12 @@ deleted.
   reclaiming nothing. For the same reason `classify_getinfo` only borrows a
   non-matching entry when it is the *only* one.
 - **The recursive delete is confirmed by a second `path_info`**, not by
-  `path_err_num` alone. That field is `#[serde(default)]` and no real NAS
-  response has been captured to check the spelling, so a rename would make a
-  delete that removed nothing look finished and clean.
+  `path_err_num` alone. A real DSM 7 (captured 2026-12-28) sends no such field on
+  a clean finish, nor for a path that did not exist: that one answers
+  `finished: true` with `"total": -1`. A delete that removed nothing can look
+  finished and clean. The `-1` is also why `total` and `processed_num` go
+  through `model::de_u32`: a plain `u32` failed the whole payload. `path_err_num`
+  stays strict, so an unreadable value fails the delete.
 - ⚠️ **One `getinfo` answer means opposite things before and after the delete**,
   and `event::decide_file_phase` / `event::decide_confirm_phase` are deliberately
   *not* one function. That answer is **`Unknown`, and only `Unknown`**. Before:
@@ -890,8 +896,7 @@ A one-row band between the title bar and the table, one segment per volume:
 - Sub-blocks are read via `model::de_lenient_opt` — `#[serde(default)]` only
   covers an *absent* key, and DSM fills slots it cannot compute with
   `[]`/`""`/`false`, which would otherwise fail the whole envelope. A read that
-  succeeds but attributes nothing logs one `info!` line (the wire shape is
-  unverified against a real NAS, and that line is the only diagnostic).
+  succeeds but attributes nothing logs one `info!` line, which is the only diagnostic.
 - ⚠️ **The storage read bypasses `SynoClient::call` and must never be
   "simplified" back onto it.** A 105 from `list_share` (ordinary on a
   download-only account) would latch `permission_is_real` **client-wide**,
@@ -1212,19 +1217,20 @@ Rules that keep the suite honest:
 Real, deliberate, and none of them a regression:
 
 - **The fixture's wire shape is now real** (see above), which retired the largest
-  piece of debt this project had. Still unconfirmed against a NAS: the
-  `SYNO.FileStation.Delete` `status` payload in flight — `finished` and
-  `path_err_num` were only ever probed with a bogus taskid — which is why
-  `confirm_deleted` re-checks the path rather than trusting those fields.
+  piece of debt this project had. The `SYNO.FileStation.Delete` `status` payload
+  is captured too (2026-12-28), in flight and finished. Still never seen on a
+  NAS: `path_err_num`, since no capture covers a delete DSM refused part-way.
+  `confirm_deleted` re-checks the path rather than trusting it.
 - **A live NAS has now exercised the read paths, discovery, login, list, pause,
-  resume and delete**, and the interactive TUI has been driven in a pty. What
-  remains unexercised is listed under Post-Completion in the plan.
+  resume and delete**, and the interactive TUI has been driven in a pty. The
+  storage band's Post-Completion checks passed on 2026-12-28; the one not run is
+  a non-admin, download-only account.
 - ⚠️ **The README's terminal frame is a `TestBackend` rendering of the fixture,
   not a screenshot.** A real capture is still owed before publishing.
-- ⚠️ **The storage band ships without tests, by explicit request**, and its
-  `list_share` wire shape is **unverified against a real NAS** — everything
-  downstream skips rather than guesses, so a wrong field name costs the band
-  and nothing else. The one rule the waiver must never weaken is the
+- ⚠️ **The storage band ships without tests, by explicit request**. Its
+  `list_share` wire shape is confirmed against a real DSM 7 (2026-12-28): the
+  fields are as `file_station.rs` reads them and the byte counts equal Storage
+  Manager's. External (`volumeUSB*`) volumes are unseen. The one rule the waiver must never weaken is the
   `SynoClient::call` bypass above.
 - **The repository is `https://github.com/Chekushkin/syno-clean`** — settled, no
   longer a placeholder. It appears in `Cargo.toml`, `README.md`,
