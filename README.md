@@ -22,7 +22,7 @@ In DSM's web UI, deleting a task leaves the files on your drive. You have to go 
 When you confirm a delete, the program removes the task's folder and everything inside it via File Station. Then it removes the Download Station task. You cannot undo this.
 
 - **Try `--dry-run` first.** It shows the same dialog (labeled `DRY RUN`) but does not actually delete anything.
-- If your DSM share has the **DSM Recycle Bin** turned on, deleted files might go to the `#recycle` folder. This means they won't free up space. This is a DSM setting that this program cannot change.
+- If your DSM share has the **DSM Recycle Bin** turned on, deleted files go to the share's `#recycle` folder and free no space until you empty it. The program does not warn you about this. This is a DSM setting that this program cannot change.
 
 ## Requirements
 
