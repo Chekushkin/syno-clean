@@ -1246,13 +1246,14 @@ Real, deliberate, and none of them a regression:
 - **Responsive column *dropping* is deferred past v1** — a narrow terminal clips
   the rightmost columns rather than rearranging.
 - **A delete on a share with the DSM Recycle Bin enabled frees nothing, and the
-  UI does not say so yet.** Confirmed on a real DSM 7 (2026-12-29) with a 2 GiB
+  UI does not say so.** Confirmed on a real DSM 7 (2026-12-29) with a 2 GiB
   file: `SYNO.FileStation.Delete` moved the folder to `/{share}/#recycle`, the
   volume's free figure did not move in two minutes, and all 2 GiB came back once
   the folder was deleted from `#recycle`. Nothing in the API answers gives it
   away: `status` finishes clean and `getinfo` on the old path says 408, so the
-  item is reported as deleted. A warning in the confirmation dialog is therefore
-  worth adding. `SYNO.Core.Share` `list` with `additional=["recyclebin"]` has the
+  item is reported as deleted. A warning in the confirmation dialog was
+  considered and dropped (2026-12-30); do not add one unless a user complains.
+  For that case: `SYNO.Core.Share` `list` with `additional=["recyclebin"]` has the
   setting (`enable_recycle_bin`), but was only tried with an admin account;
   `getinfo` on `/{share}/#recycle` needs no `SYNO.Core` call, but whether the
   folder outlives switching the bin off is unchecked.
